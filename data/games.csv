@@ -324,7 +324,7 @@ game_id,season,game_type,game_date,tipoff_utc,home_team_abbreviation,away_team_a
 401910086,2026-27,regular,2026-12-03,2026-12-04T00:30Z,MIA,WAS,3,125,121,,,False
 401910087,2026-27,regular,2026-12-03,2026-12-04T01:00Z,CHI,CLE,3,104,116,,,False
 401910089,2026-27,regular,2026-12-03,2026-12-04T03:00Z,POR,UTA,3,118,109,,,False
-401909450,2026-27,regular,2026-12-04,2026-12-05T00:00Z,ATL,PHI,1,,,NBA Cup - Quarterfinals,,False
+401909450,2026-27,regular,2026-12-04,2026-12-05T00:00Z,ATL,PHI,2,,,NBA Cup - Quarterfinals,,False
 401909451,2026-27,regular,2026-12-04,2026-12-05T02:30Z,DAL,SAS,1,,,NBA Cup - Quarterfinals,,False
 401909452,2026-27,regular,2026-12-05,2026-12-06T00:30Z,DET,BOS,1,,,NBA Cup - Quarterfinals,,False
 401909453,2026-27,regular,2026-12-05,2026-12-06T03:00Z,POR,MEM,1,,,NBA Cup - Quarterfinals,,False
