@@ -227,3 +227,52 @@ def test_moneyline_result_and_win_prob_calibration():
     tot = core.accuracy_by_win_prob(g, "total")
     assert tot["n"] == 3                                        # the push is left out
     assert tot["table"].set_index("Pred Win %").loc["55–60%", "Flat ROI %"] == 0.0   # one win at +100, one loss
+
+
+def _ml_odds():
+    row = {"snapshot_label": "morning", "snapshot_utc": "2026-12-30T15:00:00Z", "game_id": "g"}
+    return pd.DataFrame([{**row, "bookmaker": "a", "ml_home": -150, "ml_away": 130}, {**row, "bookmaker": "b", "ml_home": -140, "ml_away": 120},
+                         {**row, "bookmaker": "c", "ml_home": 100, "ml_away": 100, "snapshot_utc": "2026-12-30T10:00:00Z"}])
+
+
+def test_ml_lines_and_prices():
+    m = core.ml_lines(_ml_odds()).iloc[0]
+    assert m["best_home_ml"] == -140 and m["best_away_ml"] == 130      # the older snapshot is ignored
+    a, b = 0.6 / (0.6 + 100 / 230), (140 / 240) / (140 / 240 + 100 / 220)
+    assert m["book_prob_home"] == pytest.approx((a + b) / 2)
+    assert core.bet_at_or_better(0.6) == -150 and core.bet_at_or_better(0.4) == 150 and core.bet_at_or_better(0.5) == 100
+    for p in (0.31, 0.5, 0.58, 0.77):                                  # exactly at the limit still pays 3%; one worse doesn't
+        price = core.bet_at_or_better(p, 0.03)
+        ev = lambda x: p * core.american_to_decimal([x]).iloc[0] - 1  # noqa: E731
+        worse = price - 1 if price != 100 else -101
+        assert ev(price) >= 0.03 - 1e-9 > ev(worse)
+    c = core.ml_choice(0.55, -140, 130)
+    assert c["side"] == "away" and c["ev"] == pytest.approx(0.45 * 2.3 - 1)
+    assert core.ml_choice(np.nan, -140, 130) is None
+
+
+def test_ml_trust_follows_the_record_and_never_looks_ahead():
+    rng = np.random.default_rng(3)
+    truth, other = rng.uniform(0.2, 0.8, 1500), rng.uniform(0.2, 0.8, 1500)
+    won = rng.random(1500) < truth
+    assert core.fit_ml_trust(truth, other, won) > 0.85 and core.fit_ml_trust(other, truth, won) < 0.15
+    assert core.fit_ml_trust([], [], []) == core.ML_TRUST_PRIOR[0]
+    assert core.adjust_win_prob(0.7, 0.5, 0.0) == pytest.approx(0.5) and core.adjust_win_prob(0.7, 0.5, 1.0) == pytest.approx(0.7)
+    df = pd.DataFrame({"game_date": np.repeat([f"2026-11-{d:02d}" for d in range(1, 31)], 50), "model_prob_home_win": truth, "book_prob_home": other,
+                       "ml_result": np.where(won, "home_win", "away_win")})
+    t = core.walk_forward_trust(df)
+    assert t.iloc[0] == core.ML_TRUST_PRIOR[0]
+    changed = df.copy()
+    changed.loc[changed["game_date"] >= "2026-11-15", "ml_result"] = "home_win"
+    same = df["game_date"] <= "2026-11-15"                             # that day's own results must not count either
+    pd.testing.assert_series_equal(core.walk_forward_trust(changed)[same], t[same])
+
+
+def test_winner_tracker():
+    g = pd.DataFrame({"game_id": list("abcd"), "game_date": ["2026-12-01"] * 4, "home_team": list("HHHH"), "away_team": list("AAAA"),
+                      "model_prob_home_win": [0.6, 0.4, 0.7, 0.5], "book_prob_home": [0.4, 0.6, 0.8, 0.6],
+                      "ml_result": ["home_win", "home_win", "away_win", "home_win"]})
+    t = core.winner_tracker(g)
+    assert t["game_id"].tolist() == list("abc")                        # the model has no favorite in d
+    assert t["model_right"].tolist() == [True, False, False] and t["book_right"].tolist() == [False, True, False]
+    assert t["lead"].tolist() == [1, 0, 0]

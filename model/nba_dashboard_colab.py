@@ -742,6 +742,126 @@ def accuracy_by_win_prob(graded: pd.DataFrame, market: str = "total", use_best_p
 
 
 # =============================================================================
+# MONEYLINE — win probabilities adjusted for the model's record against the book
+# =============================================================================
+ML_TRUST_PRIOR = (0.5, 0.25)   # before any results: split the difference with the book, unsure either way
+
+
+def ml_lines(odds: pd.DataFrame, label: str = "morning") -> pd.DataFrame:
+    """One row per game_id: the books' median home win probability (vig removed book by book) and the
+    best moneyline price on each side."""
+    cols = ["game_id", "book_prob_home", "best_home_ml", "best_away_ml"]
+    if odds is None or odds.empty:
+        return pd.DataFrame(columns=cols)
+    o = odds[(odds["snapshot_label"] == label) & odds["game_id"].notna()].copy()
+    for c in ("ml_home", "ml_away"):
+        o[c] = pd.to_numeric(o[c], errors="coerce")
+    o = o.dropna(subset=["ml_home", "ml_away"])
+    if o.empty:
+        return pd.DataFrame(columns=cols)
+    o["game_id"] = o["game_id"].astype(str)
+    o = o[o["snapshot_utc"] == o.groupby("game_id")["snapshot_utc"].transform("max")]
+    o["p"] = devig_pair(o["ml_home"], o["ml_away"])
+    return pd.DataFrame([{"game_id": gid, "book_prob_home": float(g["p"].median()), "best_home_ml": _best(g["ml_home"]),
+                          "best_away_ml": _best(g["ml_away"])} for gid, g in o.groupby("game_id")], columns=cols)
+
+
+def _logit(p):
+    p = np.clip(np.asarray(p, float), 0.02, 0.98)
+    return np.log(p / (1 - p))
+
+
+def adjust_win_prob(p_model, p_book, trust: float):
+    """The book's probability moved toward the model's by `trust` (0 = the book's, 1 = the model's), in log odds."""
+    b = _logit(p_book)
+    return 1.0 / (1.0 + np.exp(-(b + trust * (_logit(p_model) - b))))
+
+
+def fit_ml_trust(p_model, p_book, home_won) -> float:
+    """How far the model's disagreements with the book deserve to be followed, judged by past results:
+    the posterior mode of the single weight in adjust_win_prob, kept between 0 and 1."""
+    mean, sd = ML_TRUST_PRIOR
+    b, y = _logit(p_book), np.asarray(home_won, float)
+    x = _logit(p_model) - b
+    ok = np.isfinite(b) & np.isfinite(x) & np.isfinite(y)
+    b, x, y = b[ok], x[ok], y[ok]
+    w = mean
+    for _ in range(25):   # the log posterior is concave, so Newton steps settle quickly
+        p = 1.0 / (1.0 + np.exp(-(b + w * x)))
+        step = (np.sum(x * (y - p)) - (w - mean) / sd ** 2) / (np.sum(x ** 2 * p * (1 - p)) + 1 / sd ** 2)
+        w += step
+        if abs(step) < 1e-8:
+            break
+    return float(np.clip(w, 0.0, 1.0))
+
+
+def walk_forward_trust(df: pd.DataFrame) -> pd.Series:
+    """The trust each game would have been bet with: fitted only on games from earlier dates."""
+    ok = df["ml_result"].isin(["home_win", "away_win"]) & df["book_prob_home"].notna() & df["model_prob_home_win"].notna()
+    out = pd.Series(ML_TRUST_PRIOR[0], index=df.index, dtype=float)
+    for day in df["game_date"].unique():
+        past = df[ok & (df["game_date"] < day)]
+        if len(past):
+            out[df["game_date"] == day] = fit_ml_trust(past["model_prob_home_win"], past["book_prob_home"], past["ml_result"] == "home_win")
+    return out
+
+
+def bet_at_or_better(p: float, min_ev: float = 0.0) -> float:
+    """The worst American price that still returns min_ev per unit at win probability p."""
+    if p is None or not np.isfinite(p) or not 0 < p < 1:
+        return np.nan
+    b = (1.0 + min_ev) / p - 1.0
+    raw = 100.0 * b if b >= 1.0 else -100.0 / b
+    price = float(np.ceil(raw - 1e-9))          # rounded toward the bettor
+    return 100.0 if -100.0 < price < 100.0 else price
+
+
+def ml_choice(p_home, price_home, price_away) -> dict | None:
+    """The better side of a moneyline by expected value, at an (adjusted) home win probability."""
+    if pd.isna(p_home) or pd.isna(price_home) or pd.isna(price_away):
+        return None
+    best = None
+    for side, p, price in (("home", p_home, price_home), ("away", 1 - p_home, price_away)):
+        b = float(american_to_decimal([price]).iloc[0]) - 1.0
+        ev = p * (b + 1.0) - 1.0
+        if best is None or ev > best["ev"]:
+            best = {"side": side, "p_win": float(p), "price": float(price), "ev": float(ev),
+                    "kelly": float(min(max(0.0, ev / b) * KELLY_FRACTION, KELLY_CAP))}
+    return best
+
+
+def ml_backtest(graded: pd.DataFrame, min_ev: float = 0.03) -> dict:
+    """Flat 1-unit moneyline bets at the best price, each judged with only earlier games' results."""
+    bets, n = [], 0
+    for _, r in graded.iterrows():
+        c = ml_choice(r.get("ml_prob_home_adj"), r.get("best_home_ml"), r.get("best_away_ml"))
+        if c is None or r["ml_result"] not in ("home_win", "away_win"):
+            continue
+        n += 1
+        if c["ev"] >= min_ev:
+            won = r["ml_result"] == f"{c['side']}_win"
+            bets.append({"won": won, "profit": bet_profit(won, c["price"]), "ev": c["ev"], "p": c["p_win"],
+                         "be": float(american_to_prob([c["price"]]).iloc[0])})
+    b = pd.DataFrame(bets)
+    mean = lambda col: float(b[col].mean() * 100) if len(b) else np.nan  # noqa: E731
+    return {"n_games": n, "n_bets": len(b), "win_rate": mean("won"), "breakeven": mean("be"), "roi": mean("profit"),
+            "avg_ev": mean("ev"), "units": float(b["profit"].sum()) if len(b) else 0.0}
+
+
+def winner_tracker(graded: pd.DataFrame) -> pd.DataFrame:
+    """One row per game both the model and the book had a favorite in, oldest first: who each picked,
+    who was right, and the model's running lead in correct winners."""
+    g = graded[graded["ml_result"].isin(["home_win", "away_win"])].dropna(subset=["model_prob_home_win", "book_prob_home"])
+    g = g[(g["model_prob_home_win"] != 0.5) & (g["book_prob_home"] != 0.5)].sort_values(["game_date", "game_id"]).reset_index(drop=True)
+    home = g["ml_result"] == "home_win"
+    m, b = g["model_prob_home_win"] > 0.5, g["book_prob_home"] > 0.5
+    return g.assign(model_pick=np.where(m, g["home_team"], g["away_team"]), book_pick=np.where(b, g["home_team"], g["away_team"]),
+                    winner=np.where(home, g["home_team"], g["away_team"]), model_right=m == home, book_right=b == home,
+                    lead=((m == home).astype(int) - (b == home).astype(int)).cumsum(),
+                    model_sq=(g["model_prob_home_win"] - home) ** 2, book_sq=(g["book_prob_home"] - home) ** 2)
+
+
+# =============================================================================
 # MODELS A, B, C — each forecasts the total and the home margin
 # =============================================================================
 """
@@ -1680,7 +1800,9 @@ def prepare_graded_history(history: pd.DataFrame, hist: pd.DataFrame, odds: pd.D
         core.prob_above(s, 0.0) if pd.isna(v) else v
         for v, s in zip(g["model_prob_home_win"], g["_margin_sorted"])
     ]
-    g = g.reset_index(drop=True)
+    g = g.merge(_morning_first(core.ml_lines, odds), on="game_id", how="left").reset_index(drop=True)
+    g["ml_trust"] = core.walk_forward_trust(g)
+    g["ml_prob_home_adj"] = core.adjust_win_prob(g["model_prob_home_win"], g["book_prob_home"], g["ml_trust"])
     if len(_GRADED_CACHE) > 8:
         _GRADED_CACHE.clear()
     _GRADED_CACHE[key] = g
@@ -1968,6 +2090,121 @@ def predict_callback(set_progress, _, gdate, n, p, d, b):
     return _background(run_predictions_pipeline, "Prediction")(set_progress, gdate, n, p, d, b)
 
 
+# ----------------------------------------------------------------------------- Moneyline (Forecast, Skill and Money Ball tabs)
+def _graded_history(fresh=False):
+    if not PREDICTIONS_HISTORY_PATH.exists():
+        return None
+    hist, odds = load_data(fresh=fresh)
+    return prepare_graded_history(pd.read_csv(PREDICTIONS_HISTORY_PATH, dtype={"game_id": str}), hist, odds)
+
+
+def moneyline_slate(df):
+    """The slate with each game's moneyline prices and win probability adjusted by the model's record up to
+    the day before, plus that trust weight and the number of games behind it."""
+    graded = _graded_history()
+    past = graded[graded["game_date"] < df["game_date"].min()] if graded is not None else pd.DataFrame()
+    past = past.dropna(subset=["model_prob_home_win", "book_prob_home"]) if len(past) else past
+    trust = (core.fit_ml_trust(past["model_prob_home_win"], past["book_prob_home"], past["ml_result"] == "home_win")
+             if len(past) else core.ML_TRUST_PRIOR[0])
+    _, odds = load_data(fresh=False)
+    out = df.drop(columns=["book_prob_home", "best_home_ml", "best_away_ml"], errors="ignore").merge(
+        _morning_first(core.ml_lines, odds), on="game_id", how="left")
+    raw = out["model_prob_home_win"] if "model_prob_home_win" in out else pd.Series(np.nan, index=out.index)
+    out["model_prob_home_win"] = [core.prob_above(_sorted_draws(d), 0.0) if pd.isna(v) else v for v, d in zip(raw, out["margin_draws_json"])]
+    out["ml_prob_home_adj"] = core.adjust_win_prob(out["model_prob_home_win"], out["book_prob_home"], trust)
+    return out, trust, len(past)
+
+
+# The call and its price come first, so they show without scrolling on a phone.
+ML_COLUMNS = ["Game", "Call", "Bet at or better", "Best price", "Best side", "Model win %", "Adjusted win %", "Book win %",
+              "EV / unit", "¼ Kelly stake", "Fair line", "Model winner"]
+
+
+def moneyline_table(df, min_ev):
+    rows = []
+    for _, r in df.iterrows():
+        row = {"Game": f"{r['away_team']} @ {r['home_team']}"}
+        c = core.ml_choice(r["ml_prob_home_adj"], r["best_home_ml"], r["best_away_ml"])
+        pm = r["model_prob_home_win"]
+        row["Model winner"] = "—" if pd.isna(pm) else f"{r['home_team'] if pm >= 0.5 else r['away_team']} {max(pm, 1 - pm) * 100:.0f}%"
+        if c is None:
+            rows.append({**row, "Best side": "—", "Model win %": "—", "Book win %": "—", "Adjusted win %": "—", "Best price": "—",
+                         "Fair line": "—", "Bet at or better": "—", "EV / unit": "—", "¼ Kelly stake": "—", "Call": "No Line"})
+            continue
+        home, bet = c["side"] == "home", c["ev"] >= min_ev
+        pct = lambda p: f"{(p if home else 1 - p) * 100:.1f}%"  # noqa: E731
+        team = r["home_team"] if home else r["away_team"]
+        rows.append({**row, "Best side": team, "Model win %": pct(pm), "Book win %": pct(r["book_prob_home"]),
+                     "Adjusted win %": pct(r["ml_prob_home_adj"]), "Best price": fmt_price(c["price"]),
+                     "Fair line": fmt_price(core.bet_at_or_better(c["p_win"])),
+                     "Bet at or better": fmt_price(core.bet_at_or_better(c["p_win"], min_ev)), "EV / unit": f"{c['ev'] * 100:+.1f}%",
+                     "¼ Kelly stake": f"{c['kelly'] * 100:.1f}% of bankroll" if bet else "—", "Call": team if bet else "NO BET"})
+    return pd.DataFrame(rows, columns=ML_COLUMNS)
+
+
+ML_CALL_STYLE = [{"if": {"filter_query": '{Call} = "NO BET"'}, "color": theme["text_muted"]},
+                 {"if": {"filter_query": '{Call} != "NO BET" && {Call} != "No Line"'}, "fontWeight": "bold", "color": theme["positive"]}]
+
+
+def moneyline_panel(df, min_ev=0.03):
+    ml, trust, n = moneyline_slate(df)
+    note = (f"Adjusted win % starts from the book's and moves {trust * 100:.0f}% of the way to the model's. That trust is learned from how the "
+            f"model's disagreements with the book turned out over {n} graded games; it falls toward 0% if the book keeps being right. "
+            f"Fair line breaks even at the adjusted win %. Bet at or better is the worst price that still returns {min_ev * 100:g}% per unit.")
+    return panel("Moneyline", [html.P(note, className="note", style={"marginBottom": "14px"}), table(moneyline_table(ml, min_ev), cond=ML_CALL_STYLE)],
+                 sub="Who wins, and the price each side is worth")
+
+
+def winner_figure(t):
+    x = np.arange(1, len(t) + 1)
+    fig = go.Figure(go.Scatter(x=x, y=t["lead"], mode="lines", name="Model's lead", line=dict(color=theme["accent"], width=2.5, shape="hv"),
+                               fill="tozeroy", fillcolor="rgba(198,244,50,0.12)", customdata=t["game_date"],
+                               hovertemplate="Game %{x} · %{customdata}<br>Lead %{y:+d}<extra></extra>"))
+    fig.add_hline(y=0, line_dash="dot", line_color=theme["text_axis"])
+    apply_plotly_theme(fig, "Correct winners, model minus book")
+    fig.update_layout(height=320, showlegend=False, xaxis_title="Graded games, in date order", yaxis=dict(title="Games ahead", tickformat="+d"))
+    return fig
+
+
+def winner_section(graded):
+    t = core.winner_tracker(graded)
+    if t.empty:
+        return panel("Picking winners · model vs. book", empty_state("No graded games with a moneyline yet."))
+    n, mr, br = len(t), int(t["model_right"].sum()), int(t["book_right"].sum())
+    split = t[t["model_right"] != t["book_right"]]
+    k = int(split["model_right"].sum())
+    skill = 1 - t["model_sq"].mean() / t["book_sq"].mean()
+    last = t.tail(50)
+    trust = core.fit_ml_trust(t["model_prob_home_win"], t["book_prob_home"], t["ml_result"] == "home_win")
+    diff = mr - br
+    standing = "level with the book" if diff == 0 else f"{abs(diff)} {'winner' if abs(diff) == 1 else 'winners'} {'ahead of' if diff > 0 else 'behind'} the book"
+    noise = 2 * np.sqrt(len(split))          # two standard errors of the lead if every disagreement were a coin flip
+    verdict = ("More than chance alone would usually give." if abs(diff) > noise else
+               f"With {len(split)} disagreements, a gap of up to about {noise:.0f} either way is normal luck, so this isn't evidence of a difference yet.")
+    cards = [kpi_card("Model vs. book", f"{diff:+d}", f"{standing} over {n} games"),
+             kpi_card("Model winners", f"{mr / n * 100:.1f}%", f"{mr} of {n}"),
+             kpi_card("Book winners", f"{br / n * 100:.1f}%", f"{br} of {n}"),
+             kpi_card("When they disagree", f"{k}–{len(split) - k}", f"model right {k} of {len(split)}" if len(split) else "no disagreements yet"),
+             kpi_card(f"Last {len(last)} games", f"{int(last['model_right'].sum()) - int(last['book_right'].sum()):+d}",
+                      f"model {last['model_right'].mean() * 100:.0f}% · book {last['book_right'].mean() * 100:.0f}%"),
+             kpi_card("Win % skill", f"{skill:+.4f}", "Brier skill vs. the book's win %; above 0 beats it"),
+             kpi_card("Trust in the model", f"{trust * 100:.0f}%", "how far moneyline bets follow it over the book")]
+    split = split.sort_values(["game_date", "game_id"], ascending=False)
+    fav = lambda p, h, a: [f"{x if v > 0.5 else y} {max(v, 1 - v) * 100:.0f}%" for v, x, y in zip(p, h, a)]  # noqa: E731
+    rows = pd.DataFrame({"Date": split["game_date"], "Game": split["away_team"] + " @ " + split["home_team"],
+                         "Model pick": fav(split["model_prob_home_win"], split["home_team"], split["away_team"]),
+                         "Book pick": fav(split["book_prob_home"], split["home_team"], split["away_team"]),
+                         "Winner": split["winner"], "Right": np.where(split["model_right"], "Model", "Book")})
+    cond = [{"if": {"filter_query": '{Right} = "Model"', "column_id": "Right"}, "color": theme["positive"], "fontWeight": "bold"},
+            {"if": {"filter_query": '{Right} = "Book"', "column_id": "Right"}, "color": theme["negative"], "fontWeight": "bold"}]
+    return panel("Picking winners · model vs. book", [
+        html.Div(cards, className="kpis"),
+        html.P(verdict, className="note", style={"margin": "12px 0"}),
+        html.Div(dcc.Graph(figure=winner_figure(t), config={"displayModeBar": False}), className="inner", style={"marginBottom": "14px"}),
+        html.Div("Games where they disagreed", className="sub-head"), table(rows, 10, cond)],
+        sub="Straight-up winners: the BPS blend's favorite against the books' moneyline favorite")
+
+
 # ----------------------------------------------------------------------------- Forecast tab
 def _tip_times() -> dict:
     """game_id -> tip-off in ET, e.g. '7:30 PM'."""
@@ -2126,7 +2363,8 @@ def render_results(store, basis):
                         "Edge": df["spread_tier"]})
     bold = [{"if": {"column_id": f"BPS ({basis.title()})"}, "fontWeight": "bold", "color": theme["accent"], "backgroundColor": HIGHLIGHT}]
     tables = [panel("Totals", table(tot, cond=bold), sub=f"Every model's forecast, the blend and the market · {store.get('date', '')}"),
-              panel("Spreads", table(spr, cond=bold), sub="Spreads name the favorite: BOS -4.5 = Boston by 4.5")]
+              panel("Spreads", table(spr, cond=bold), sub="Spreads name the favorite: BOS -4.5 = Boston by 4.5"),
+              moneyline_panel(df)]
     return strip, best_bets(df), edge_board(df, basis), tables
 
 
@@ -2405,6 +2643,7 @@ def render_performance(n_clicks, cm_model):
         html.P("Brier skill above 0 means the model's probabilities beat the market's own, with the vig removed using both sides' prices. "
                "ECE measures the sample-weighted average gap between predicted and realized win % across buckets (lower is better).",
                className="note"),
+        winner_section(graded),
         confusion_section(graded, cm_model),
         html.Div([panel("Totals accuracy", table(_accuracy_rows(graded, "total"), cond=bold)),
                   panel("Spreads accuracy", table(_accuracy_rows(graded, "margin"), cond=bold))], className="grid-even"),
@@ -2503,6 +2742,10 @@ def render_moneyball(rule, ci_pct, ev_pct, store):
                          style={"display": "flex", "flexDirection": "column", "gap": "14px"})
     sections = [panel("Today's calls", [html.P(explain, className="note", style={"marginBottom": "14px"}), calls],
                       sub=f"{rule_label} vs. the morning line")]
+    if store and store.get("ok"):
+        sections.append(moneyline_panel(out, min_ev))
+    if rule != "ev":
+        sections.append(html.P(f"Moneyline bets use expected value under either rule (now {ev_pct:g}%), because a win probability has no interval.", className="note"))
 
     def backtest_panel(children):
         return panel("Historical backtest", children, sub=f"The {rule_label} rule on graded history, flat 1-unit bets")
@@ -2525,6 +2768,13 @@ def render_moneyball(rule, ci_pct, ev_pct, store):
                   kpi_card(f"{label} · CLV", f"{r['avg_clv']:+.2f} pts" if pd.notna(r["avg_clv"]) else "—",
                            f"interval misses {r['outside_pct']:.0f}% vs {bt['nominal_outside_pct']:.0f}% nominal"
                            if rule == "interval" and pd.notna(r["outside_pct"]) else "")]
+    ml = core.ml_backtest(prep, min_ev)
+    if ml["n_games"]:
+        cards += [kpi_card("Moneyline · Bets", f"{ml['n_bets']} / {ml['n_games']}", f"EV ≥ {min_ev * 100:g}% at the adjusted win %"),
+                  kpi_card("Moneyline · Win rate", f"{ml['win_rate']:.1f}%" if ml["n_bets"] else "—",
+                           f"breakeven {ml['breakeven']:.1f}% at prices taken" if ml["n_bets"] else ""),
+                  kpi_card("Moneyline · Units", f"{ml['units']:+.2f}",
+                           f"ROI {ml['roi']:+.1f}% · avg expected {ml['avg_ev']:+.1f}%" if ml["n_bets"] else "")]
     calls_df = bt["calls"]
     figs = []
     for m, (hi, lo), (c_hi, c_lo), ylab in (("total", ("over", "under"), ("OVER", "UNDER"), ["Over", "Under"]),
