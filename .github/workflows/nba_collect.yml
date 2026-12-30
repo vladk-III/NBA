@@ -2,19 +2,13 @@ name: NBA Betting Data Collector
 
 on:
   schedule:
-    # Three runs a day. Odd minutes avoid GitHub's top-of-the-hour queue, and both times
-    # leave room for GitHub's delays (scheduled runs have been starting 2.5-4 hours late).
-    # Cron is UTC; ET is 4h behind in EDT, 5h in EST.
-    # ── Pregame: refresh schedule + stats, then odds + Kalshi snapshot ──
-    # 12:47 UTC = 8:47 AM EDT / 7:47 AM EST; even 3.5h late it lands before noon ET tips
-    - cron: "47 12 * * *"
-    # ── Closing: odds + Kalshi again, for closing line value ───────────
-    # 19:17 UTC = 3:17 PM EDT / 2:17 PM EST; even 3.5h late it lands before the 7 PM ET tips.
-    # Costs 3 more Odds API credits a game day (~90 a month).
-    - cron: "17 19 * * *"
-    # ── Postgame: final scores + box scores, rebuild stats ─────────────
-    # 07:17 UTC = 3:17 AM EDT / 2:17 AM EST, after every West Coast game is final
-    - cron: "17 7 * * *"
+    # GitHub starts scheduled runs hours late and skips some, so instead of one run per job this checks
+    # twice an hour and does whatever is due (resolve_due in collect_nba.py): morning lines from 9:30 AM
+    # ET, closing lines 1h45 before the evening tips, box scores after 3 AM ET. Most checks do nothing,
+    # and a snapshot is only ever taken once, so this costs no extra Odds API credits.
+    - cron: "13,43 * * * *"
+    # Once a day regardless, so schedule changes are picked up on days without games.
+    - cron: "17 8 * * *"
 
   workflow_dispatch:
     inputs:
@@ -23,7 +17,7 @@ on:
         required: false
         default: "auto"
         type: choice
-        options: [auto, postgame, morning, closing, validate, probe]
+        options: [auto, due, postgame, morning, closing, validate, probe]
       date:
         description: "Override today's date (ET), YYYY-MM-DD"
         required: false
@@ -36,6 +30,7 @@ on:
 
 permissions:
   contents: write
+  actions: write   # starts the predictions workflow
 
 concurrency:
   group: nba-collect
@@ -73,9 +68,8 @@ jobs:
           ARGS=()
           # Scheduled runs say which run they are, so a delayed start can't be mislabeled.
           case "${{ github.event.schedule }}" in
-            "47 12 * * *") ARGS+=(--mode morning) ;;
-            "17 19 * * *") ARGS+=(--mode closing) ;;
-            "17 7 * * *")  ARGS+=(--mode postgame) ;;
+            "13,43 * * * *") ARGS+=(--mode due) ;;
+            "17 8 * * *")    ARGS+=(--mode postgame) ;;
           esac
           if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
             [ -n "$MODE" ] && ARGS+=(--mode "$MODE")
@@ -86,6 +80,7 @@ jobs:
 
       # Runs even when a snapshot failed, so the stats that did update are kept.
       - name: Commit updated data
+        id: commit
         if: always() && steps.collect.outputs.collected == 'true'
         env:
           BRANCH: ${{ github.ref_name }}
@@ -98,10 +93,19 @@ jobs:
           git diff --cached --quiet && echo "No changes to commit" && exit 0
           git commit -m "data: ${MODE} — ${DAY}"
           for i in 1 2 3; do
-            git pull --rebase origin "$BRANCH" && git push origin "HEAD:$BRANCH" && break
+            git pull --rebase origin "$BRANCH" && git push origin "HEAD:$BRANCH" && echo "pushed=true" >> "$GITHUB_OUTPUT" && exit 0
             echo "Push attempt $i failed, retrying..."
             sleep 5
           done
+          exit 1
+
+      # New lines or results: retrain, regrade, forecast and refresh the app. Closing counts too, for games
+      # whose line wasn't up yet in the morning.
+      - name: Start predictions
+        if: always() && steps.commit.outputs.pushed == 'true' && github.ref_name == 'main'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow run nba_predict.yml --ref main --repo "$GITHUB_REPOSITORY"
 
       - name: Check email configured
         id: email_check

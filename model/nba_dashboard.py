@@ -35,6 +35,7 @@ CSV_CACHE_TTL_SEC = 300
 MAX_STORED_DRAWS = 1000          # per game per market in predictions_history.csv (file-size guard)
 AGENTS = ["A", "B", "C"]
 AGENT_NAMES = {"A": "Mod A (Pace×Eff)", "B": "Mod B (Team)", "C": "Mod C (Market)"}
+RHAT_COL = "R\u0302"
 
 import io
 import json
@@ -71,6 +72,7 @@ import arviz as az
 import diskcache
 import plotly.graph_objects as go
 from dash import Dash, html, dcc, Input, Output, State, dash_table, DiskcacheManager, no_update
+from dash.dash_table.Format import Format, Scheme
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 LOG = logging.getLogger("nba_dashboard")
@@ -109,9 +111,11 @@ try:
     DRIVE_BASE = Path("/content/drive/MyDrive/Stonks") / "Basketball/NBA/2026-27"
 except Exception:
     DRIVE_BASE = Path("./NBA_Betting_Engine")
+if os.environ.get("NBA_STATE_DIR"):   # GitHub Actions (model/auto_pipeline.py)
+    DRIVE_BASE = Path(os.environ["NBA_STATE_DIR"])
 STATE_DIR = DRIVE_BASE / "nba_model_state"
 STATE_DIR.mkdir(parents=True, exist_ok=True)
-PREDICTIONS_HISTORY_PATH = DRIVE_BASE / "predictions_history.csv"
+PREDICTIONS_HISTORY_PATH = Path(os.environ.get("NBA_PREDICTIONS_PATH") or DRIVE_BASE / "predictions_history.csv")
 BUNDLE_PATH = STATE_DIR / "model_bundle.pkl"
 BPS_BUNDLE_PATH = STATE_DIR / "bps_bundle.pkl"
 
@@ -225,6 +229,13 @@ html, body { background: var(--bg); margin: 0 !important; padding: 0 !important;
 .kpi-label { font-family: var(--display); font-weight: 700; text-transform: uppercase; letter-spacing: .08em; font-size: 13px; color: var(--muted); }
 .kpi-value { font-family: var(--display); font-style: italic; font-weight: 800; font-size: 32px; color: var(--lime); font-variant-numeric: tabular-nums; }
 .kpi-sub { font-size: 12.5px; color: var(--soft); }
+.ae-strip { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 12px; margin-bottom: 14px; }
+.ae-card { background: var(--card); border: 1px solid var(--line); border-radius: 16px; padding: 12px 14px; min-width: 0; }
+.ae-card-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; margin-bottom: 10px; }
+.ae-card-title { font-family: var(--display); font-style: italic; font-weight: 800; text-transform: uppercase; letter-spacing: .04em; font-size: 16px; color: var(--text); }
+.ae-stat-grid { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 6px; }
+.ae-stat-lbl { font-family: var(--display); font-weight: 700; font-size: 11px; letter-spacing: .06em; text-transform: uppercase; color: var(--muted); }
+.ae-stat-val { font-size: 13.5px; font-weight: 700; color: var(--text); font-variant-numeric: tabular-nums; margin-top: 2px; }
 .controls { display: flex; flex-wrap: wrap; gap: 14px 20px; align-items: flex-end; }
 .field-wrap { display: flex; flex-direction: column; gap: 5px; }
 .field-label { font-family: var(--display); font-weight: 700; text-transform: uppercase; letter-spacing: .08em; font-size: 12.5px; color: var(--muted); }
@@ -248,6 +259,7 @@ html, body { background: var(--bg); margin: 0 !important; padding: 0 !important;
 input[type=radio] { accent-color: #C6F432; }
 .Select-control, .Select-menu-outer, .VirtualizedSelectOption { background: var(--card) !important; color: var(--text) !important; border-color: var(--line) !important; }
 .Select-value-label, .Select-placeholder { color: var(--text) !important; }
+.dash-filter input { background: var(--shell) !important; color: var(--text) !important; border: 1px solid var(--line) !important; border-radius: 6px !important; padding: 3px 6px !important; font-family: var(--body) !important; }
 @media (max-width: 600px) { .shell { margin: 8px; padding: 14px 12px 20px; border-radius: 20px; } .topbar { gap: 12px; }
   .bets { grid-template-columns: minmax(0, 1fr); } .grid-even { grid-template-columns: minmax(0, 1fr); } }
 """
@@ -505,10 +517,12 @@ HISTORY_COLS = (["game_id", "game_date", "season", "home_team", "away_team"]
                    "over_price", "under_price", "best_over_price", "best_under_price",
                    "home_price", "away_price", "best_home_price", "best_away_price", "kalshi_total",
                    "kalshi_home_margin", "edge_total", "edge_margin", "edge_total_z", "edge_margin_z", "total_tier", "spread_tier",
-                   "model_prob_over", "model_prob_home_cover", "total_draws_json", "margin_draws_json", "predicted_at"])
+                   "model_prob_over", "model_prob_home_cover", "total_draws_json", "margin_draws_json", "predicted_at",
+                   "model_prob_home_win"])
 
 
-def run_predictions_pipeline(set_progress, game_date, n_samples, n_particles, delta, beta):
+def run_predictions_pipeline(set_progress, game_date, n_samples, n_particles, delta, beta, game_ids=None):
+    """Forecast a date's unplayed games and log them; game_ids limits it to those games."""
     n_samples = _clean(n_samples, core.BPS_DEFAULTS["samples"], 200, 100000, int)
     n_particles = _clean(n_particles, core.BPS_DEFAULTS["particles"], 50, 20000, int)
     delta = _clean(delta, core.BPS_DEFAULTS["delta"], 0.5, 1.0)
@@ -526,6 +540,8 @@ def run_predictions_pipeline(set_progress, game_date, n_samples, n_particles, de
     open_games = feats[feats["total_points"].isna()]
     today = datetime.now(EASTERN).strftime("%Y-%m-%d")
     target = str(game_date)[:10] if game_date else today
+    if game_ids is not None:
+        open_games = open_games[open_games["game_id"].isin(set(game_ids))]
     slate = open_games[open_games["game_date"] == target]
     if slate.empty:
         later = sorted(d for d in open_games["game_date"].unique() if d >= today)
@@ -574,6 +590,7 @@ def run_predictions_pipeline(set_progress, game_date, n_samples, n_particles, de
             rec["model_prob_over"] = float((pool_t > r["line_total"]).mean()) if pd.notna(r["line_total"]) else np.nan
             rec["model_prob_home_cover"] = (float((pool_m > r["line_implied_home_margin"]).mean())
                                             if pd.notna(r["line_implied_home_margin"]) else np.nan)
+            rec["model_prob_home_win"] = float((pool_m > 0.0).mean())
         recs.append(rec)
     out = pd.concat([out, pd.DataFrame(recs, index=out.index)], axis=1)
     for c in HISTORY_COLS:
@@ -633,9 +650,18 @@ def prepare_graded_history(history: pd.DataFrame, hist: pd.DataFrame, odds: pd.D
     g["actual_margin"] = g["home_points"] - g["away_points"]
     g["total_result"] = [core.total_result(a, l) for a, l in zip(g["actual_total"], g["line_total"])]
     g["spread_result"] = [core.spread_result(a, l) for a, l in zip(g["actual_margin"], g["line_spread_home"])]
+    g["ml_result"] = [core.ml_result(a) for a in g["actual_margin"]]
     g["_total_sorted"] = g["total_draws_json"].map(_sorted_draws)
     g["_margin_sorted"] = g["margin_draws_json"].map(_sorted_draws)
-    g = g.reset_index(drop=True)
+    if "model_prob_home_win" not in g.columns:
+        g["model_prob_home_win"] = np.nan
+    g["model_prob_home_win"] = [
+        core.prob_above(s, 0.0) if pd.isna(v) else v
+        for v, s in zip(g["model_prob_home_win"], g["_margin_sorted"])
+    ]
+    g = g.merge(_morning_first(core.ml_lines, odds), on="game_id", how="left").reset_index(drop=True)
+    g["ml_trust"] = core.walk_forward_trust(g)
+    g["ml_prob_home_adj"] = core.adjust_win_prob(g["model_prob_home_win"], g["book_prob_home"], g["ml_trust"])
     if len(_GRADED_CACHE) > 8:
         _GRADED_CACHE.clear()
     _GRADED_CACHE[key] = g
@@ -839,7 +865,7 @@ tab3_layout = html.Div([
 tab4_layout = html.Div([
     panel("Sampler health", dcc.Loading(html.Div(id="diag-health"), color=theme["accent"]),
           right=html.Button("Refresh", id="diag-refresh-btn", n_clicks=0, className="btn btn--ghost"),
-          sub="Convergence of each model's last training run: R̂ near 1, plenty of effective draws, no divergences"),
+          sub=f"Convergence of each model's last training run: {RHAT_COL} near 1, plenty of effective draws, no divergences"),
     panel("Trace & mixing", html.Div([
         html.Div([field("Model", dcc.Dropdown(id="diag-model", value="a", clearable=False, searchable=False, style={"width": "240px"},
                                               options=[{"label": "Model A · Pace × efficiency", "value": "a"},
@@ -921,6 +947,121 @@ def bps_callback(set_progress, _, p, d, b):
               progress=[Output("predict-status", "children")], prevent_initial_call=True)
 def predict_callback(set_progress, _, gdate, n, p, d, b):
     return _background(run_predictions_pipeline, "Prediction")(set_progress, gdate, n, p, d, b)
+
+
+# ----------------------------------------------------------------------------- Moneyline (Forecast, Skill and Money Ball tabs)
+def _graded_history(fresh=False):
+    if not PREDICTIONS_HISTORY_PATH.exists():
+        return None
+    hist, odds = load_data(fresh=fresh)
+    return prepare_graded_history(pd.read_csv(PREDICTIONS_HISTORY_PATH, dtype={"game_id": str}), hist, odds)
+
+
+def moneyline_slate(df):
+    """The slate with each game's moneyline prices and win probability adjusted by the model's record up to
+    the day before, plus that trust weight and the number of games behind it."""
+    graded = _graded_history()
+    past = graded[graded["game_date"] < df["game_date"].min()] if graded is not None else pd.DataFrame()
+    past = past.dropna(subset=["model_prob_home_win", "book_prob_home"]) if len(past) else past
+    trust = (core.fit_ml_trust(past["model_prob_home_win"], past["book_prob_home"], past["ml_result"] == "home_win")
+             if len(past) else core.ML_TRUST_PRIOR[0])
+    _, odds = load_data(fresh=False)
+    out = df.drop(columns=["book_prob_home", "best_home_ml", "best_away_ml"], errors="ignore").merge(
+        _morning_first(core.ml_lines, odds), on="game_id", how="left")
+    raw = out["model_prob_home_win"] if "model_prob_home_win" in out else pd.Series(np.nan, index=out.index)
+    out["model_prob_home_win"] = [core.prob_above(_sorted_draws(d), 0.0) if pd.isna(v) else v for v, d in zip(raw, out["margin_draws_json"])]
+    out["ml_prob_home_adj"] = core.adjust_win_prob(out["model_prob_home_win"], out["book_prob_home"], trust)
+    return out, trust, len(past)
+
+
+# The call and its price come first, so they show without scrolling on a phone.
+ML_COLUMNS = ["Game", "Call", "Bet at or better", "Best price", "Best side", "Model win %", "Adjusted win %", "Book win %",
+              "EV / unit", "¼ Kelly stake", "Fair line", "Model winner"]
+
+
+def moneyline_table(df, min_ev):
+    rows = []
+    for _, r in df.iterrows():
+        row = {"Game": f"{r['away_team']} @ {r['home_team']}"}
+        c = core.ml_choice(r["ml_prob_home_adj"], r["best_home_ml"], r["best_away_ml"])
+        pm = r["model_prob_home_win"]
+        row["Model winner"] = "—" if pd.isna(pm) else f"{r['home_team'] if pm >= 0.5 else r['away_team']} {max(pm, 1 - pm) * 100:.0f}%"
+        if c is None:
+            rows.append({**row, "Best side": "—", "Model win %": "—", "Book win %": "—", "Adjusted win %": "—", "Best price": "—",
+                         "Fair line": "—", "Bet at or better": "—", "EV / unit": "—", "¼ Kelly stake": "—", "Call": "No Line"})
+            continue
+        home, bet = c["side"] == "home", c["ev"] >= min_ev
+        pct = lambda p: f"{(p if home else 1 - p) * 100:.1f}%"  # noqa: E731
+        team = r["home_team"] if home else r["away_team"]
+        rows.append({**row, "Best side": team, "Model win %": pct(pm), "Book win %": pct(r["book_prob_home"]),
+                     "Adjusted win %": pct(r["ml_prob_home_adj"]), "Best price": fmt_price(c["price"]),
+                     "Fair line": fmt_price(core.bet_at_or_better(c["p_win"])),
+                     "Bet at or better": fmt_price(core.bet_at_or_better(c["p_win"], min_ev)), "EV / unit": f"{c['ev'] * 100:+.1f}%",
+                     "¼ Kelly stake": f"{c['kelly'] * 100:.1f}% of bankroll" if bet else "—", "Call": team if bet else "NO BET"})
+    return pd.DataFrame(rows, columns=ML_COLUMNS)
+
+
+ML_CALL_STYLE = [{"if": {"filter_query": '{Call} = "NO BET"'}, "color": theme["text_muted"]},
+                 {"if": {"filter_query": '{Call} != "NO BET" && {Call} != "No Line"'}, "fontWeight": "bold", "color": theme["positive"]}]
+
+
+def moneyline_panel(df, min_ev=0.03):
+    ml, trust, n = moneyline_slate(df)
+    note = (f"Adjusted win % starts from the book's and moves {trust * 100:.0f}% of the way to the model's. That trust is learned from how the "
+            f"model's disagreements with the book turned out over {n} graded games; it falls toward 0% if the book keeps being right. "
+            f"Fair line breaks even at the adjusted win %. Bet at or better is the worst price that still returns {min_ev * 100:g}% per unit.")
+    return panel("Moneyline", [html.P(note, className="note", style={"marginBottom": "14px"}), table(moneyline_table(ml, min_ev), cond=ML_CALL_STYLE)],
+                 sub="Who wins, and the price each side is worth")
+
+
+def winner_figure(t):
+    x = np.arange(1, len(t) + 1)
+    fig = go.Figure(go.Scatter(x=x, y=t["lead"], mode="lines", name="Model's lead", line=dict(color=theme["accent"], width=2.5, shape="hv"),
+                               fill="tozeroy", fillcolor="rgba(198,244,50,0.12)", customdata=t["game_date"],
+                               hovertemplate="Game %{x} · %{customdata}<br>Lead %{y:+d}<extra></extra>"))
+    fig.add_hline(y=0, line_dash="dot", line_color=theme["text_axis"])
+    apply_plotly_theme(fig, "Correct winners, model minus book")
+    fig.update_layout(height=320, showlegend=False, xaxis_title="Graded games, in date order", yaxis=dict(title="Games ahead", tickformat="+d"))
+    return fig
+
+
+def winner_section(graded):
+    t = core.winner_tracker(graded)
+    if t.empty:
+        return panel("Picking winners · model vs. book", empty_state("No graded games with a moneyline yet."))
+    n, mr, br = len(t), int(t["model_right"].sum()), int(t["book_right"].sum())
+    split = t[t["model_right"] != t["book_right"]]
+    k = int(split["model_right"].sum())
+    skill = 1 - t["model_sq"].mean() / t["book_sq"].mean()
+    last = t.tail(50)
+    trust = core.fit_ml_trust(t["model_prob_home_win"], t["book_prob_home"], t["ml_result"] == "home_win")
+    diff = mr - br
+    standing = "level with the book" if diff == 0 else f"{abs(diff)} {'winner' if abs(diff) == 1 else 'winners'} {'ahead of' if diff > 0 else 'behind'} the book"
+    noise = 2 * np.sqrt(len(split))          # two standard errors of the lead if every disagreement were a coin flip
+    verdict = ("More than chance alone would usually give." if abs(diff) > noise else
+               f"With {len(split)} disagreements, a gap of up to about {noise:.0f} either way is normal luck, so this isn't evidence of a difference yet.")
+    cards = [kpi_card("Model vs. book", f"{diff:+d}", f"{standing} over {n} games"),
+             kpi_card("Model winners", f"{mr / n * 100:.1f}%", f"{mr} of {n}"),
+             kpi_card("Book winners", f"{br / n * 100:.1f}%", f"{br} of {n}"),
+             kpi_card("When they disagree", f"{k}–{len(split) - k}", f"model right {k} of {len(split)}" if len(split) else "no disagreements yet"),
+             kpi_card(f"Last {len(last)} games", f"{int(last['model_right'].sum()) - int(last['book_right'].sum()):+d}",
+                      f"model {last['model_right'].mean() * 100:.0f}% · book {last['book_right'].mean() * 100:.0f}%"),
+             kpi_card("Win % skill", f"{skill:+.4f}", "Brier skill vs. the book's win %; above 0 beats it"),
+             kpi_card("Trust in the model", f"{trust * 100:.0f}%", "how far moneyline bets follow it over the book")]
+    split = split.sort_values(["game_date", "game_id"], ascending=False)
+    fav = lambda p, h, a: [f"{x if v > 0.5 else y} {max(v, 1 - v) * 100:.0f}%" for v, x, y in zip(p, h, a)]  # noqa: E731
+    rows = pd.DataFrame({"Date": split["game_date"], "Game": split["away_team"] + " @ " + split["home_team"],
+                         "Model pick": fav(split["model_prob_home_win"], split["home_team"], split["away_team"]),
+                         "Book pick": fav(split["book_prob_home"], split["home_team"], split["away_team"]),
+                         "Winner": split["winner"], "Right": np.where(split["model_right"], "Model", "Book")})
+    cond = [{"if": {"filter_query": '{Right} = "Model"', "column_id": "Right"}, "color": theme["positive"], "fontWeight": "bold"},
+            {"if": {"filter_query": '{Right} = "Book"', "column_id": "Right"}, "color": theme["negative"], "fontWeight": "bold"}]
+    return panel("Picking winners · model vs. book", [
+        html.Div(cards, className="kpis"),
+        html.P(verdict, className="note", style={"margin": "12px 0"}),
+        html.Div(dcc.Graph(figure=winner_figure(t), config={"displayModeBar": False}), className="inner", style={"marginBottom": "14px"}),
+        html.Div("Games where they disagreed", className="sub-head"), table(rows, 10, cond)],
+        sub="Straight-up winners: the BPS blend's favorite against the books' moneyline favorite")
 
 
 # ----------------------------------------------------------------------------- Forecast tab
@@ -1081,7 +1222,8 @@ def render_results(store, basis):
                         "Edge": df["spread_tier"]})
     bold = [{"if": {"column_id": f"BPS ({basis.title()})"}, "fontWeight": "bold", "color": theme["accent"], "backgroundColor": HIGHLIGHT}]
     tables = [panel("Totals", table(tot, cond=bold), sub=f"Every model's forecast, the blend and the market · {store.get('date', '')}"),
-              panel("Spreads", table(spr, cond=bold), sub="Spreads name the favorite: BOS -4.5 = Boston by 4.5")]
+              panel("Spreads", table(spr, cond=bold), sub="Spreads name the favorite: BOS -4.5 = Boston by 4.5"),
+              moneyline_panel(df)]
     return strip, best_bets(df), edge_board(df, basis), tables
 
 
@@ -1101,6 +1243,231 @@ def _accuracy_rows(graded, market):
     return pd.DataFrame(rows)
 
 
+def _format_cal_table(df: pd.DataFrame) -> pd.DataFrame:
+    if df.empty:
+        return df
+    out = pd.DataFrame({"Pred Win %": df["Pred Win %"], "Games": df["Games"]})
+    out["Avg Pred %"] = [f"{v:.1f}%" if pd.notna(v) else "—" for v in df["Avg Pred %"]]
+    out["Actual Win %"] = [f"{v:.1f}%" if pd.notna(v) else "—" for v in df["Actual Win %"]]
+    out["Diff (pts)"] = [f"{v:+.1f}" if pd.notna(v) else "—" for v in df["Diff (pts)"]]
+    if "Flat ROI %" in df.columns:
+        out["Flat ROI %"] = [f"{v:+.1f}%" if pd.notna(v) else "—" for v in df["Flat ROI %"]]
+    elif "Fair Odds" in df.columns:
+        out["Fair Odds"] = df["Fair Odds"]
+    return out
+
+
+def calibration_figure(tot_df: pd.DataFrame, spr_df: pd.DataFrame, ml_df: pd.DataFrame):
+    fig = go.Figure()
+    fig.add_trace(go.Scatter(
+        x=[50, 100], y=[50, 100], mode="lines", name="Perfect calibration",
+        line=dict(color=theme["text_muted"], dash="dash", width=1.5), hoverinfo="skip",
+    ))
+    fig.add_hline(
+        y=52.38, line_dash="dot", line_color=theme["negative"],
+        annotation_text="-110 breakeven (52.4%)",
+    )
+    series = [
+        (tot_df, "Totals (O/U)", theme["accent"], "Flat ROI %", "Flat ROI: %{customdata[3]:+.1f}%"),
+        (spr_df, "Spreads (ATS)", theme["accent2"], "Flat ROI %", "Flat ROI: %{customdata[3]:+.1f}%"),
+        (ml_df, "Moneyline (SU)", theme["colors"][2], "Fair Odds", "Fair odds: %{customdata[3]}"),
+    ]
+    for df, name, color, extra_col, extra_fmt in series:
+        valid = df[df["Games"] > 0] if not df.empty else df
+        if valid.empty:
+            continue
+        sizes = np.clip(valid["Games"].to_numpy(float) * 1.4 + 9, 10, 26)
+        custom = np.column_stack([valid["Pred Win %"], valid["Games"], valid["Diff (pts)"], valid[extra_col]])
+        fig.add_trace(go.Scatter(
+            x=valid["Avg Pred %"], y=valid["Actual Win %"], mode="lines+markers", name=name,
+            line=dict(color=color, width=2.5),
+            marker=dict(size=sizes, color=color, line=dict(width=1.5, color=theme["card_bg"])),
+            customdata=custom,
+            hovertemplate=(
+                f"<b>{name}</b> · Bucket %{{customdata[0]}}<br>"
+                "Avg predicted: %{x:.1f}%<br>"
+                "Actual win rate: %{y:.1f}% (n=%{customdata[1]:.0f})<br>"
+                "Calibration diff: %{customdata[2]:+.1f} pts<br>"
+                f"{extra_fmt}<extra></extra>"
+            ),
+        ))
+    apply_plotly_theme(fig, "BPS calibration · Predicted % win vs. realized win rate")
+    fig.update_layout(height=360, xaxis=dict(title="Average predicted win %", range=[49, 100]),
+                      yaxis=dict(title="Realized win %", range=[30, 102]))
+    return fig
+
+
+def _error_stats(series: pd.Series, benchmark: pd.Series | None = None) -> dict:
+    """Descriptive statistics for non-missing absolute errors."""
+    valid = pd.to_numeric(series, errors="coerce").dropna()
+    n = int(len(valid))
+    if n == 0:
+        return {"n": 0, "mae": np.nan, "sd": np.nan, "median": np.nan, "iqr": np.nan, "rmse": np.nan, "beat_book": np.nan}
+    q25, q75 = np.percentile(valid, [25, 75])
+    beat_pct = np.nan
+    if benchmark is not None:
+        paired = pd.DataFrame({"m": pd.to_numeric(series, errors="coerce"),
+                               "b": pd.to_numeric(benchmark, errors="coerce")}).dropna()
+        decided = paired[paired["m"] != paired["b"]]
+        if len(decided) > 0:
+            beat_pct = float((decided["m"] < decided["b"]).mean() * 100.0)
+    return {
+        "n": n,
+        "mae": float(valid.mean()),
+        "sd": float(valid.std(ddof=1)) if n > 1 else 0.0,
+        "median": float(valid.median()),
+        "iqr": float(q75 - q25),
+        "rmse": float(np.sqrt(np.mean(np.square(valid)))),
+        "beat_book": beat_pct,
+    }
+
+
+def archive_summary_strip(rows: list[dict]) -> html.Div:
+    """Render descriptive statistics cards for Book/Model Total & Spread absolute errors."""
+    if not rows:
+        return html.Div("No rows available for summary statistics.", className="note", style={"marginBottom": "12px"})
+    df_view = pd.DataFrame(rows)
+    for col in ("Book Total AE", "Model Total AE", "Book Line AE", "Model Line AE"):
+        if col not in df_view.columns:
+            df_view[col] = np.nan
+
+    specs = [
+        ("Book Total AE", theme["colors"][3], _error_stats(df_view["Book Total AE"]), "Close / Book"),
+        ("Model Total AE", theme["accent"], _error_stats(df_view["Model Total AE"], df_view["Book Total AE"]), None),
+        ("Book Line AE", theme["colors"][2], _error_stats(df_view["Book Line AE"]), "Morning Line"),
+        ("Model Line AE", theme["accent2"], _error_stats(df_view["Model Line AE"], df_view["Book Line AE"]), None),
+    ]
+
+    fmt_num = lambda v: "—" if v is None or not np.isfinite(v) else f"{v:.2f}"  # noqa: E731
+    cards = []
+    for title, accent, s, tag in specs:
+        if np.isfinite(s["beat_book"]):
+            pill_cls = "pill pill--good" if s["beat_book"] >= 50.0 else "pill pill--bad"
+            badge = html.Span(f"Beats Book {s['beat_book']:.1f}%", className=pill_cls)
+        else:
+            badge = html.Span(tag or "Benchmark", className="pill")
+
+        stats = [
+            ("n", str(s["n"])),
+            ("MAE", fmt_num(s["mae"])),
+            ("SD", fmt_num(s["sd"])),
+            ("Median", fmt_num(s["median"])),
+            ("IQR", fmt_num(s["iqr"])),
+            ("RMSE", fmt_num(s["rmse"])),
+        ]
+        cards.append(html.Div([
+            html.Div([html.Span(title, className="ae-card-title"), badge], className="ae-card-head"),
+            html.Div([
+                html.Div([html.Div(lbl, className="ae-stat-lbl"), html.Div(val, className="ae-stat-val")])
+                for lbl, val in stats
+            ], className="ae-stat-grid"),
+        ], className="ae-card", style={"borderTop": f"3px solid {accent}"}))
+
+    return html.Div(cards, className="ae-strip")
+
+
+def archive_section(graded: pd.DataFrame) -> list:
+    """Build the descriptive statistics summary strip + enhanced Game-by-game archive DataTable."""
+    arch = graded.sort_values("game_date", ascending=False).copy()
+    fs = lambda col: [format_spread_val(v, h, a) for v, h, a in zip(arch[col], arch["home_team"], arch["away_team"])]  # noqa: E731
+
+    ref_book_total = arch["close_total"].combine_first(arch["line_total"])
+    book_total_ae = (arch["actual_total"] - ref_book_total).abs()
+    model_total_ae = (arch["actual_total"] - arch["combined_total_median"]).abs()
+    book_line_ae = (arch["actual_margin"] - arch["line_implied_home_margin"]).abs()
+    model_line_ae = (arch["actual_margin"] - arch["combined_margin_median"]).abs()
+
+    archive = pd.DataFrame({
+        "Date": arch["game_date"],
+        "Game": arch["away_team"] + " @ " + arch["home_team"],
+        "Book Total": arch["line_total"],
+        "Model Total": arch["combined_total_median"].round(1),
+        "Actual Total": arch["actual_total"],
+        "Close Total": arch["close_total"],
+        "Book Total AE": book_total_ae,
+        "Model Total AE": model_total_ae,
+        "Book Line": fs("line_implied_home_margin"),
+        "Model Line": fs("combined_margin_median"),
+        "Actual": fs("actual_margin"),
+        "Book Line AE": book_line_ae,
+        "Model Line AE": model_line_ae,
+    })
+
+    ae_fmt = Format(precision=1, scheme=Scheme.fixed, nully="—")
+    num_fmt = Format(nully="—")
+    ae_cols = {"Book Total AE", "Model Total AE", "Book Line AE", "Model Line AE"}
+    num_cols = {"Book Total", "Model Total", "Actual Total", "Close Total"}
+
+    columns = []
+    for c in archive.columns:
+        if c in ae_cols:
+            columns.append({"name": c, "id": c, "type": "numeric", "format": ae_fmt})
+        elif c in num_cols:
+            columns.append({"name": c, "id": c, "type": "numeric", "format": num_fmt})
+        else:
+            columns.append({"name": c, "id": c, "type": "text"})
+
+    cond = [
+        {"if": {"column_id": list(ae_cols)}, "fontWeight": "600"},
+        {
+            "if": {
+                "filter_query": "{Model Total AE} >= 0 && {Book Total AE} >= 0 && {Model Total AE} < {Book Total AE}",
+                "column_id": "Model Total AE",
+            },
+            "color": theme["positive"],
+            "backgroundColor": HIGHLIGHT,
+        },
+        {
+            "if": {
+                "filter_query": "{Model Line AE} >= 0 && {Book Line AE} >= 0 && {Model Line AE} < {Book Line AE}",
+                "column_id": "Model Line AE",
+            },
+            "color": theme["accent2"],
+            "backgroundColor": "rgba(157, 107, 255, 0.10)",
+        },
+    ]
+
+    records = archive.where(pd.notnull(archive), None).to_dict("records")
+    return [
+        html.Div(id="archive-error-summary", children=archive_summary_strip(records)),
+        html.Div(dash_table.DataTable(
+            id="archive-table",
+            data=records,
+            columns=columns,
+            style_cell=TABLE_STYLE_CELL,
+            style_header=TABLE_STYLE_HEADER,
+            style_filter={
+                "backgroundColor": theme["shell_bg"],
+                "color": theme["text_main"],
+                "border": "none",
+                "borderBottom": f"1px solid {theme['border']}",
+                "padding": "6px 10px",
+                "fontSize": "12px",
+            },
+            sort_action="native",
+            filter_action="native",
+            filter_options={"case": "insensitive"},
+            page_size=15,
+            style_data_conditional=cond,
+            style_table={"overflowX": "auto"},
+            css=[
+                {"selector": ".previous-next-container, .page-number", "rule": f"color: {theme['text_axis']};"},
+                {"selector": "input.current-page", "rule": f"background: {theme['card_bg']}; color: {theme['text_main']};"},
+            ],
+        ), className="inner", style={"padding": "4px 6px"}),
+    ]
+
+
+@app.callback(
+    Output("archive-error-summary", "children"),
+    Input("archive-table", "derived_virtual_data"),
+    Input("archive-table", "data"),
+)
+def update_archive_summary(virtual_rows, all_rows):
+    active_rows = virtual_rows if virtual_rows is not None else all_rows
+    return archive_summary_strip(active_rows or [])
+
+
 @app.callback(Output("performance-results", "children"), Input("refresh-history-btn", "n_clicks"), Input("cm-model-dropdown", "value"))
 def render_performance(n_clicks, cm_model):
     if not PREDICTIONS_HISTORY_PATH.exists():
@@ -1112,26 +1479,48 @@ def render_performance(n_clicks, cm_model):
         return empty_state("No graded games yet.", f"{len(history)} predictions logged; they're graded once final scores land.")
     bss_t, n_t = brier_skill(graded, "model_prob_over", "total_result", "over", "under", "over_price", "under_price")
     bss_s, n_s = brier_skill(graded, "model_prob_home_cover", "spread_result", "home_cover", "away_cover", "home_price", "away_price")
+    cal_t = core.accuracy_by_win_prob(graded, "total")
+    cal_s = core.accuracy_by_win_prob(graded, "margin")
+    cal_ml = core.accuracy_by_win_prob(graded, "moneyline")
     bold = [{"if": {"filter_query": '{Model} contains "BPS"'}, "fontWeight": "bold", "color": theme["accent"], "backgroundColor": HIGHLIGHT}]
-    arch = graded.sort_values("game_date", ascending=False)
-    fs = lambda col: [format_spread_val(v, h, a) for v, h, a in zip(arch[col], arch["home_team"], arch["away_team"])]  # noqa: E731
-    archive = pd.DataFrame({
-        "Date": arch["game_date"], "Game": arch["away_team"] + " @ " + arch["home_team"],
-        "Book Total": arch["line_total"], "Model Total": arch["combined_total_median"].round(1),
-        "Actual Total": arch["actual_total"], "Close Total": arch["close_total"],
-        "Book Line": fs("line_implied_home_margin"), "Model Line": fs("combined_margin_median"), "Actual": fs("actual_margin")})
+    roi_cond = [
+        {"if": {"filter_query": '{Flat ROI %} contains "+"', "column_id": "Flat ROI %"}, "color": theme["positive"], "fontWeight": "bold"},
+        {"if": {"filter_query": '{Flat ROI %} contains "-"', "column_id": "Flat ROI %"}, "color": theme["negative"]},
+    ]
     return [
         html.Div([kpi_card("Totals Brier skill", f"{bss_t:.4f}" if pd.notna(bss_t) else "—",
                            f"P(over) vs de-vigged market · {n_t} games"),
                   kpi_card("Spreads Brier skill", f"{bss_s:.4f}" if pd.notna(bss_s) else "—",
                            f"P(home covers) vs de-vigged market · {n_s} games"),
+                  kpi_card("Totals cal. error (ECE)", f"{cal_t['ece']:.1f} pts" if pd.notna(cal_t["ece"]) else "—",
+                           f"O/U buckets · {cal_t['n']} games"),
+                  kpi_card("Spreads cal. error (ECE)", f"{cal_s['ece']:.1f} pts" if pd.notna(cal_s["ece"]) else "—",
+                           f"ATS buckets · {cal_s['n']} games"),
+                  kpi_card("Moneyline cal. error (ECE)", f"{cal_ml['ece']:.1f} pts" if pd.notna(cal_ml["ece"]) else "—",
+                           f"SU win buckets · {cal_ml['n']} games"),
                   kpi_card("Graded games", f"{len(graded)}", f"{len(history)} predictions logged")], className="kpis"),
-        html.P("Brier skill above 0 means the model's probabilities beat the market's own, with the vig removed using both sides' prices.",
+        html.P("Brier skill above 0 means the model's probabilities beat the market's own, with the vig removed using both sides' prices. "
+               "ECE measures the sample-weighted average gap between predicted and realized win % across buckets (lower is better).",
                className="note"),
+        winner_section(graded),
         confusion_section(graded, cm_model),
         html.Div([panel("Totals accuracy", table(_accuracy_rows(graded, "total"), cond=bold)),
                   panel("Spreads accuracy", table(_accuracy_rows(graded, "margin"), cond=bold))], className="grid-even"),
-        panel("Game-by-game archive", table(archive)),
+        panel("Accuracy by predicted % win (BPS)", [
+            html.Div(dcc.Graph(figure=calibration_figure(cal_t["table"], cal_s["table"], cal_ml["table"]),
+                               config={"displayModeBar": False}),
+                     className="inner", style={"marginBottom": "14px"}),
+            html.Div([
+                html.Div([html.Div("Totals (O/U) · vs. book total", className="sub-head"),
+                          table(_format_cal_table(cal_t["table"]), page_size=10, cond=roi_cond)]),
+                html.Div([html.Div("Spreads (ATS) · vs. book spread", className="sub-head"),
+                          table(_format_cal_table(cal_s["table"]), page_size=10, cond=roi_cond)]),
+                html.Div([html.Div("Moneyline (SU) · straight-up winner", className="sub-head"),
+                          table(_format_cal_table(cal_ml["table"]), page_size=10)]),
+            ], className="grid-even"),
+        ], sub="BPS favored-side win probability separated by method of % (O/U, ATS, and straight-up Moneyline)"),
+        panel("Game-by-game archive", archive_section(graded),
+              sub="Book Total AE uses Close Total with fallback to Book Total; missing values are excluded from summary stats"),
     ]
 
 
@@ -1212,6 +1601,10 @@ def render_moneyball(rule, ci_pct, ev_pct, store):
                          style={"display": "flex", "flexDirection": "column", "gap": "14px"})
     sections = [panel("Today's calls", [html.P(explain, className="note", style={"marginBottom": "14px"}), calls],
                       sub=f"{rule_label} vs. the morning line")]
+    if store and store.get("ok"):
+        sections.append(moneyline_panel(out, min_ev))
+    if rule != "ev":
+        sections.append(html.P(f"Moneyline bets use expected value under either rule (now {ev_pct:g}%), because a win probability has no interval.", className="note"))
 
     def backtest_panel(children):
         return panel("Historical backtest", children, sub=f"The {rule_label} rule on graded history, flat 1-unit bets")
@@ -1234,6 +1627,13 @@ def render_moneyball(rule, ci_pct, ev_pct, store):
                   kpi_card(f"{label} · CLV", f"{r['avg_clv']:+.2f} pts" if pd.notna(r["avg_clv"]) else "—",
                            f"interval misses {r['outside_pct']:.0f}% vs {bt['nominal_outside_pct']:.0f}% nominal"
                            if rule == "interval" and pd.notna(r["outside_pct"]) else "")]
+    ml = core.ml_backtest(prep, min_ev)
+    if ml["n_games"]:
+        cards += [kpi_card("Moneyline · Bets", f"{ml['n_bets']} / {ml['n_games']}", f"EV ≥ {min_ev * 100:g}% at the adjusted win %"),
+                  kpi_card("Moneyline · Win rate", f"{ml['win_rate']:.1f}%" if ml["n_bets"] else "—",
+                           f"breakeven {ml['breakeven']:.1f}% at prices taken" if ml["n_bets"] else ""),
+                  kpi_card("Moneyline · Units", f"{ml['units']:+.2f}",
+                           f"ROI {ml['roi']:+.1f}% · avg expected {ml['avg_ev']:+.1f}%" if ml["n_bets"] else "")]
     calls_df = bt["calls"]
     figs = []
     for m, (hi, lo), (c_hi, c_lo), ylab in (("total", ("over", "under"), ("OVER", "UNDER"), ["Over", "Under"]),
@@ -1364,12 +1764,12 @@ def model_diagnostics(key):
             for label, i, arr in items:
                 rows.append({"Parameter": label, "Mean": float(arr.mean()), "SD": float(arr.std()),
                              "Low": float(np.quantile(arr, 0.055)), "High": float(np.quantile(arr, 0.945)),
-                             "R̂": pick(rhat, var, i), "ESS bulk": pick(ess_b, var, i), "ESS tail": pick(ess_t, var, i)})
+                             RHAT_COL: pick(rhat, var, i), "ESS bulk": pick(ess_b, var, i), "ESS tail": pick(ess_t, var, i)})
         else:   # long vector (e.g. one rating per team-season): mean/SD/interval describe the spread of its elements' means
             means = np.array([arr.mean() for _, _, arr in items])
             rows.append({"Parameter": f"{var} ({len(items)} values)", "Mean": float(means.mean()), "SD": float(means.std()),
                          "Low": float(np.quantile(means, 0.055)), "High": float(np.quantile(means, 0.945)),
-                         "R̂": float(np.nanmax(rhat.get(var, [np.nan]))), "ESS bulk": float(np.nanmin(ess_b.get(var, [np.nan]))),
+                         RHAT_COL: float(np.nanmax(rhat.get(var, [np.nan]))), "ESS bulk": float(np.nanmin(ess_b.get(var, [np.nan]))),
                          "ESS tail": float(np.nanmin(ess_t.get(var, [np.nan])))})
     params = pd.DataFrame(rows)
     post = idata.posterior
@@ -1402,7 +1802,7 @@ def health_card(key, d):
                          html.P("Not trained yet. Press 1 · Train.", className="empty-sub")], className="health-card")
     n = d["chains"] * d["draws"]
     div_rate = d["divergences"] / n * 100 if np.isfinite(d["divergences"]) else np.nan
-    rows = [("Max R̂", f"{d['max_rhat']:.3f}", _grade(d["max_rhat"], 1.01, 1.05, False)),
+    rows = [(f"Max {RHAT_COL}", f"{d['max_rhat']:.3f}", _grade(d["max_rhat"], 1.01, 1.05, False)),
             ("Min bulk ESS", f"{d['min_ess_bulk']:.0f}", _grade(d["min_ess_bulk"], 400, 100)),
             ("Min tail ESS", f"{d['min_ess_tail']:.0f}", _grade(d["min_ess_tail"], 400, 100)),
             ("Divergences", "—" if not np.isfinite(d["divergences"]) else f"{d['divergences']} ({div_rate:.2f}%)",
@@ -1482,13 +1882,24 @@ def render_diagnostics(tab, _):
     frames = [d["params"].assign(Model=k.upper()) for k, d in diags.items() if d is not None]
     if frames:
         p = pd.concat(frames, ignore_index=True)
-        tbl = pd.DataFrame({"Model": p["Model"], "Parameter": p["Parameter"], "Mean": p["Mean"].round(3), "SD": p["SD"].round(3),
-                            "89% interval": [f"{lo:.2f} to {hi:.2f}" for lo, hi in zip(p["Low"], p["High"])],
-                            "R̂": p["R̂"].round(3), "ESS bulk": p["ESS bulk"].round(0), "ESS tail": p["ESS tail"].round(0)})
-        cond = [{"if": {"filter_query": "{R̂} > 1.01", "column_id": "R̂"}, "color": "#FFB547", "fontWeight": "bold"},
-                {"if": {"filter_query": "{R̂} > 1.05", "column_id": "R̂"}, "color": theme["negative"], "fontWeight": "bold"},
-                {"if": {"filter_query": "{ESS bulk} < 400", "column_id": "ESS bulk"}, "color": "#FFB547", "fontWeight": "bold"},
-                {"if": {"filter_query": "{ESS tail} < 400", "column_id": "ESS tail"}, "color": "#FFB547", "fontWeight": "bold"}]
+        tbl = pd.DataFrame({
+            "Model": p["Model"],
+            "Parameter": p["Parameter"],
+            "Mean": p["Mean"].round(3),
+            "SD": p["SD"].round(3),
+            "89% interval": [f"{lo:.2f} to {hi:.2f}" for lo, hi in zip(p["Low"], p["High"])],
+            RHAT_COL: p[RHAT_COL].round(3),
+            "ESS bulk": p["ESS bulk"].round(0),
+            "ESS tail": p["ESS tail"].round(0),
+        })
+        rhat_q_warn = "{" + RHAT_COL + "} > 1.01"
+        rhat_q_bad = "{" + RHAT_COL + "} > 1.05"
+        cond = [
+            {"if": {"filter_query": rhat_q_warn, "column_id": RHAT_COL}, "color": "#FFB547", "fontWeight": "bold"},
+            {"if": {"filter_query": rhat_q_bad, "column_id": RHAT_COL}, "color": theme["negative"], "fontWeight": "bold"},
+            {"if": {"filter_query": "{ESS bulk} < 400", "column_id": "ESS bulk"}, "color": "#FFB547", "fontWeight": "bold"},
+            {"if": {"filter_query": "{ESS tail} < 400", "column_id": "ESS tail"}, "color": "#FFB547", "fontWeight": "bold"},
+        ]
         params = table(tbl, page_size=20, cond=cond)
     else:
         params = empty_state("No trained models yet.", "Press 1 · Train, then come back here.")

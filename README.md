@@ -13,17 +13,27 @@ Pregame (8:47 AM ET)              Closing (3:17 PM ET)              Postgame (3:
 └──────────────────────────┘      └──────────────────────────┘      └───────────────────────────┘
 ```
 
+## NBAX app
+
+**[Download NBAX.apk](https://github.com/vladk-III/NBA/releases/latest/download/NBAX.apk)** (Android 8 or newer). Open it on the phone and allow installs from your browser when asked. The same app runs in a browser from `docs/` once GitHub Pages is on (Settings → Pages → Deploy from a branch → `main`, `/docs`).
+
+The app shows the Colab dashboard: `model/auto_pipeline.py` calls the dashboard's own render functions and publishes the result to the `app-data` branch, which the app reads each time it is opened. The 1/2/3 buttons open the workflow on GitHub, because the steps run there.
+
 ## Schedule
 
-GitHub delays or drops scheduled runs at the top of the hour, so every run is on an odd minute. Scheduled runs have been starting 2.5–4 hours late, so the times leave room for that. Cron is in UTC, so Eastern times shift by an hour when daylight saving time ends.
+GitHub starts scheduled runs hours late and skips some, so the collector checks twice an hour (`13,43 * * * *`) and does whatever is due. A snapshot is only taken once a day per label.
 
-| Cron (UTC)    | EDT / EST          | Mode     | Purpose |
-|---------------|--------------------|----------|---------|
-| `47 12 * * *` | 8:47 / 7:47 AM     | morning  | Morning lines and Kalshi; lands before noon ET holiday tips even when late |
-| `17 19 * * *` | 3:17 / 2:17 PM     | closing  | Late lines and Kalshi for closing line value; lands before the 7 PM ET tips even 3.5 hours late |
-| `17 7 * * *`  | 3:17 / 2:17 AM     | postgame | Final scores and box scores for last night's games, rebuild stats |
+| Due (ET) | Mode | Purpose |
+|---|---|---|
+| From 9:30 AM, or 2.5 hours before an earlier first tip | morning | Lines and Kalshi for the day |
+| From 1h45 before the first-quartile tip | closing | Late lines and Kalshi, for closing line value |
+| From 3 AM, while a past game isn't final or today's games have no stats row | postgame | Box scores, rebuild stats |
 
-Snapshots only cover games that have not tipped off yet. On days without games, every run is a no-op. A run fails (and GitHub emails you) if games remain today but the odds snapshot came back empty or errored; stats are still committed.
+Snapshots only cover games that have not tipped off yet. A run fails (and GitHub emails you) if games remain today but the odds snapshot came back empty or errored; stats are still committed.
+
+### Automatic training and predictions
+
+Every collection that saves something starts **NBA Train, Predict & Publish**: train Models A, B and C, fit BPS (2,000 particles, δ = β = 0.9), forecast, export the app's data. A game is forecast once, the first time it has a line and before it tips; that forecast is the one graded. Forecasts are appended to `data/predictions_history.csv`.
 
 ## Setup
 
@@ -72,6 +82,9 @@ Append-only. Every open line in Kalshi's NBA game-total markets (`KXNBATOTAL`, "
 ### `kalshi_spread_snapshots.csv`
 The same for Kalshi's spread markets (`KXNBASPREAD`, "TEAM wins by over X points"), with a `team` column naming whose margin each line is.
 
+### `predictions_history.csv`
+Every logged forecast: each model's mean and spread, the BPS blend, lines, prices, win/cover/over probabilities and 1,000 draws per market. Started from the Colab history (Oct 20 – Dec 29, 2026) and appended to by GitHub Actions. Colab keeps writing its own copy on Drive.
+
 ### `nba_merged_data.csv`
 The model-ready table for the current season: the historical stats row, the morning lines with the original column names (`DraftKings - Over/Under Total`, …), the same for closing lines prefixed with `Close `, a `Consensus` median across all books, Kalshi's top-volume total line, Kalshi's top-volume spread line (`Kalshi Spread Team` wins by more than `Kalshi Spread Line`; plus `Kalshi Spread Covered` once the game is final), and the results `Total Score`, `Over Hit (...)` and `Home Covered (...)` (blank on a push or before the game is played).
 
@@ -91,6 +104,8 @@ A draft of the NBA version of the NFL dashboard. Three models each forecast **bo
 - Money Ball has two bet rules, chosen on its tab:
   - **Expected value (default):** bet a side only when P(win) × payout − P(loss), at the best price across books, is at least the threshold you set (3% by default). Pushes return the stake. A quarter-Kelly stake (capped at 5% of bankroll) is shown as a sizing guide.
   - **Credible interval (the NFL rule):** bet when the line falls outside the BPS interval. NBA game-to-game noise makes this interval wide, so it bets rarely.
+- **Moneyline:** for each game, the side with the better expected value, the model's and the book's win %, and an adjusted win % that decides the bet. The adjustment moves the book's probability (vig removed) toward the model's by a learned trust weight between 0 and 1: prior N(0.5, 0.25), updated by how past disagreements turned out, using earlier dates only. *Bet at or better* is the worst price that still returns the EV threshold. In the first 285 games, betting the raw model win % lost about 19 units.
+- **Picking winners (Skill tab):** the model's straight-up picks against the books' moneyline favorites: running lead, record when they disagree, win % skill, and whether the gap is bigger than luck.
 - **Diagnostics tab:** sampler health for each model (max R̂, minimum bulk and tail ESS, divergences, E-BFMI), trace, density and rank plots for any parameter, a table of every parameter's posterior and convergence, and how the BPS weights on A, B and C moved game by game, with the particle filter's effective sample size.
 - Bets are graded at the best price across books, with ROI and closing line value (morning line vs. closing line). A sweep chart shows selectivity, win rate and ROI across thresholds or interval widths.
 - Files: `nba_model_core.py` (features, BPS, odds, grading; numpy/pandas only, unit-tested), `nba_models.py` (PyMC models), `nba_dashboard.py` (pipelines and Dash UI).

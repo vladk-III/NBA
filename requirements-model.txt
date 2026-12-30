@@ -1,0 +1,11 @@
+# Training and predicting on GitHub Actions. Pinned: PyMC, ArviZ and nutpie break each other between releases.
+requests==2.34.2
+pandas==3.1.2
+numpy==2.5.5
+pymc==6.5.1
+arviz==1.4.0
+nutpie==0.16.11
+netCDF4==1.7.6
+dash[diskcache]==4.5.2
+multiprocess==0.70.19
+plotly==7.3.0

@@ -1,0 +1,32 @@
+/* What Dash's own components provide in Colab: selects, sliders, tables, tabs. Everything else is the dashboard's CSS. */
+html, body { background: #060708; color: #F2F3F5; }
+body { padding: env(safe-area-inset-top, 0) env(safe-area-inset-right, 0) env(safe-area-inset-bottom, 0) env(safe-area-inset-left, 0); overflow-x: hidden; }
+.boot { font: 500 15px Barlow, system-ui, sans-serif; color: #A3A8B3; padding: 48px 20px; text-align: center; }
+#notice { font: 500 13.5px Barlow, system-ui, sans-serif; background: #1F2126; color: #FFB547; padding: 10px 16px; text-align: center; }
+.nav { display: flex; }
+.nav-tab { font-family: var(--body); cursor: pointer; }
+.nav-tab:focus-visible, select:focus-visible, .tbl button:focus-visible { outline: 2px solid var(--lime); outline-offset: 2px; }
+a.rail-btn { text-decoration: none; }
+select.field { appearance: none; max-width: 100%; padding-right: 32px;
+  background: #1F2126 url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='8'%3E%3Cpath d='M1 1l5 5 5-5' fill='none' stroke='%23A3A8B3' stroke-width='2'/%3E%3C/svg%3E") no-repeat right 12px center; }
+.radios { display: flex; flex-wrap: wrap; gap: 8px 4px; }
+.radios label { display: inline-flex; align-items: center; gap: 6px; min-height: 32px; }
+.slider { display: flex; align-items: center; gap: 14px; }
+.slider input { flex: 1; min-width: 0; accent-color: #C6F432; height: 32px; }
+.slider output { font: italic 800 22px var(--display); color: var(--lime); min-width: 58px; text-align: right; }
+.tbl { overflow-x: auto; }
+.tbl table { border-collapse: collapse; width: 100%; }
+.tbl th button { all: unset; cursor: pointer; white-space: nowrap; }
+.tbl td { white-space: nowrap; }
+.filter { width: 100%; min-width: 72px; background: var(--shell); color: var(--text); border: 1px solid var(--line); border-radius: 6px; padding: 5px 7px; font: 500 13px var(--body); }
+.filter:focus-visible { outline: 2px solid var(--lime); }
+.pager { display: flex; justify-content: flex-end; align-items: center; gap: 12px; padding: 8px; font-size: 13px; color: var(--soft); }
+.pager button { background: var(--shell); color: var(--text); border: 1px solid var(--line); border-radius: 8px; min-width: 36px; height: 32px; }
+.pager button:disabled { opacity: .35; }
+#tab1-page > div > * + * { margin-top: 20px; }
+.busy { opacity: .45; transition: opacity .15s; }
+.main, .panel, .inner { max-width: 100%; }
+@media (max-width: 600px) { .grid-even { grid-template-columns: minmax(0, 1fr) !important; } #ev-slider-box, #ci-slider-box { min-width: 0 !important; flex-basis: 100% !important; }
+  .field-wrap { max-width: 100%; } .ae-stat-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .topbar { justify-content: space-between; } .nav { order: 3; flex: 1 0 100%; justify-content: space-between; } .nav-tab { padding: 10px 6px !important; } .top-chip { padding: 6px 9px; font-size: 12px; } }
+.pager[hidden], #notice[hidden] { display: none; }

@@ -1,0 +1,73 @@
+name: NBA Train, Predict & Publish
+
+# Started by the collector whenever it saves new lines or results. Trains Models A, B and C, fits BPS,
+# logs forecasts to data/predictions_history.csv and publishes the app's data to the app-data branch.
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ["model/**", "requirements-model.txt", ".github/workflows/nba_predict.yml"]
+  pull_request:       # a full practice run; saves and publishes nothing
+    paths: ["model/**", "requirements-model.txt", ".github/workflows/nba_predict.yml"]
+
+permissions:
+  contents: write
+
+concurrency:
+  group: nba-predict-${{ github.event_name == 'pull_request' && github.ref || 'main' }}
+  cancel-in-progress: false
+
+jobs:
+  predict:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'pull_request' && github.ref || 'main' }}
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+          cache: pip
+          cache-dependency-path: requirements-model.txt
+
+      - run: pip install -r requirements-model.txt pytest
+
+      - name: Check which games may be forecast
+        run: python -m pytest -q tests/test_auto_pipeline.py
+
+      - name: Fetch the published builds
+        run: |
+          git clone -q --depth 1 --branch app-data "https://github.com/$GITHUB_REPOSITORY.git" app-data || mkdir app-data
+          rm -rf app-data/.git
+
+      - name: Train, fit BPS, predict and export
+        run: python model/auto_pipeline.py --site app-data
+
+      - name: Save the predictions
+        if: github.event_name != 'pull_request'
+        run: |
+          git config user.name  "nba-bot"
+          git config user.email "nba-bot@users.noreply.github.com"
+          git add data/predictions_history.csv
+          git diff --cached --quiet && echo "No new predictions" && exit 0
+          git commit -q -m "predictions: $(TZ=America/New_York date +%F)"
+          for i in 1 2 3; do
+            git pull -q --rebase origin main && git push -q origin HEAD:main && exit 0
+            sleep 5
+          done
+          exit 1
+
+      # app-data only ever holds the latest builds, as a single commit, so it doesn't grow the repository.
+      - name: Publish the app's data
+        if: github.event_name != 'pull_request'
+        run: |
+          cd app-data
+          git init -q -b app-data
+          git config user.name  "nba-bot"
+          git config user.email "nba-bot@users.noreply.github.com"
+          echo "Written by the NBA Train, Predict & Publish workflow. Replaced on every run." > README.md
+          git add -A && git commit -q -m "App data $(python -c 'import json; print(json.load(open("meta.json"))["build"])')"
+          git push -q --force "https://x-access-token:${{ github.token }}@github.com/$GITHUB_REPOSITORY.git" app-data

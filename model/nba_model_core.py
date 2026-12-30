@@ -152,6 +152,15 @@ def american_to_decimal(odds):
     return pd.Series(np.where(o < 0, 1.0 + 100.0 / -o, 1.0 + o / 100.0), index=o.index).where(o.notna())
 
 
+def prob_to_american(p: float) -> str:
+    """Implied break-even American odds string for a win probability p in (0, 1)."""
+    if p is None or not np.isfinite(p) or p <= 0.0 or p >= 1.0:
+        return "—"
+    if p >= 0.5:
+        return f"{-int(round(100.0 * p / (1.0 - p)))}"
+    return f"+{int(round(100.0 * (1.0 - p) / p))}"
+
+
 def devig_pair(price_a, price_b):
     """Fair probability of side A from the two prices of one market (multiplicative de-vig)."""
     pa, pb = american_to_prob(price_a), american_to_prob(price_b)
@@ -266,7 +275,7 @@ def _best(prices: pd.Series) -> float:
 # delta (R_t = C_{t-1}/delta); the residual variance is discounted by beta. Each particle keeps
 # an analytic Kalman state for theta; particles are reweighted by the one-step predictive
 # likelihood and systematically resampled when the ESS drops.
-BPS_DEFAULTS = {"particles": 1000, "samples": 2000, "delta": 0.99, "beta": 0.99}
+BPS_DEFAULTS = {"particles": 2000, "samples": 2000, "delta": 0.9, "beta": 0.9}
 BPS_PRIOR_DOF = 7.0
 BPS_ESS_FRAC = 0.5
 BPS_PRIOR_INTERCEPT_SD = 5.0
@@ -400,6 +409,15 @@ def spread_result(actual_margin, line_spread_home):
     if net == 0:
         return "push"
     return "home_cover" if net > 0 else "away_cover"
+
+
+def ml_result(actual_margin):
+    """Straight-up winner from the home team's margin."""
+    if pd.isna(actual_margin):
+        return None
+    if actual_margin == 0:
+        return "push"
+    return "home_win" if actual_margin > 0 else "away_win"
 
 
 def bet_profit(won, price) -> float:
@@ -553,3 +571,205 @@ def backtest(prep: pd.DataFrame, conf_level: float = 0.55, use_best_price: bool 
         }
     out["calls"] = pd.DataFrame(rows, columns=["market", "game_id", "call", "result"])
     return out
+
+
+WIN_PROB_BINS = [0.50, 0.55, 0.60, 0.65, 0.70, 1.0001]
+WIN_PROB_LABELS = ["50–55%", "55–60%", "60–65%", "65–70%", "70%+"]
+
+
+def accuracy_by_win_prob(graded: pd.DataFrame, market: str = "total", use_best_price: bool = True) -> dict:
+    """Group graded non-push games by the BPS model's predicted win probability for its favored
+    side (>= 50%) and compute realized win rate, calibration gap, flat-bet ROI (or break-even
+    fair odds for moneyline), and overall Expected Calibration Error (ECE).
+
+    market: 'total' (O/U), 'margin' (ATS), or 'moneyline' (straight-up winner)."""
+    if graded is None or graded.empty:
+        return {"table": pd.DataFrame(), "ece": np.nan, "n": 0}
+    has_prices = market in ("total", "margin")
+    if market == "total":
+        p_col, res_col, yes, no = "model_prob_over", "total_result", "over", "under"
+        px_hi, px_lo = ("best_over_price", "best_under_price") if use_best_price else ("over_price", "under_price")
+    elif market == "margin":
+        p_col, res_col, yes, no = "model_prob_home_cover", "spread_result", "home_cover", "away_cover"
+        px_hi, px_lo = ("best_home_price", "best_away_price") if use_best_price else ("home_price", "away_price")
+    elif market == "moneyline":
+        p_col, res_col, yes, no = "model_prob_home_win", "ml_result", "home_win", "away_win"
+        px_hi, px_lo = None, None
+    else:
+        raise ValueError(f"Unknown market: {market}")
+
+    if p_col not in graded.columns or res_col not in graded.columns:
+        return {"table": pd.DataFrame(), "ece": np.nan, "n": 0}
+
+    g = graded[graded[res_col].isin([yes, no])].dropna(subset=[p_col]).copy()
+    if g.empty:
+        return {"table": pd.DataFrame(), "ece": np.nan, "n": 0}
+
+    p = g[p_col].astype(float)
+    pick_hi = p >= 0.5
+    g["pred_win_prob"] = np.where(pick_hi, p, 1.0 - p).clip(0.5, 1.0)
+    g["won"] = np.where(pick_hi, g[res_col] == yes, g[res_col] == no).astype(float)
+
+    if has_prices:
+        hi_prices = g[px_hi] if px_hi in g.columns else pd.Series(np.nan, index=g.index)
+        lo_prices = g[px_lo] if px_lo in g.columns else pd.Series(np.nan, index=g.index)
+        taken_px = pd.Series(np.where(pick_hi, hi_prices, lo_prices), index=g.index).fillna(-110.0)
+        g["profit"] = [bet_profit(bool(w), px) for w, px in zip(g["won"], taken_px)]
+
+    g["bin"] = pd.cut(g["pred_win_prob"], bins=WIN_PROB_BINS, labels=WIN_PROB_LABELS, right=False, include_lowest=True)
+
+    rows = []
+    ece_num = 0.0
+    total_n = len(g)
+    for lbl in WIN_PROB_LABELS:
+        sub = g[g["bin"] == lbl]
+        n = len(sub)
+        if n == 0:
+            row = {
+                "Pred Win %": lbl, "Games": 0, "Avg Pred %": np.nan,
+                "Actual Win %": np.nan, "Diff (pts)": np.nan,
+            }
+            if has_prices:
+                row["Flat ROI %"] = np.nan
+            else:
+                row["Fair Odds"] = "—"
+            rows.append(row)
+            continue
+        avg_pred = float(sub["pred_win_prob"].mean() * 100.0)
+        actual_win = float(sub["won"].mean() * 100.0)
+        diff = actual_win - avg_pred
+        ece_num += (n / total_n) * abs(diff)
+        row = {
+            "Pred Win %": lbl,
+            "Games": int(n),
+            "Avg Pred %": round(avg_pred, 1),
+            "Actual Win %": round(actual_win, 1),
+            "Diff (pts)": round(diff, 1),
+        }
+        if has_prices:
+            row["Flat ROI %"] = round(float(sub["profit"].mean() * 100.0), 1)
+        else:
+            row["Fair Odds"] = prob_to_american(actual_win / 100.0)
+        rows.append(row)
+
+    return {"table": pd.DataFrame(rows), "ece": float(ece_num), "n": int(total_n)}
+
+
+# =============================================================================
+# MONEYLINE — win probabilities adjusted for the model's record against the book
+# =============================================================================
+ML_TRUST_PRIOR = (0.5, 0.25)   # before any results: split the difference with the book, unsure either way
+
+
+def ml_lines(odds: pd.DataFrame, label: str = "morning") -> pd.DataFrame:
+    """One row per game_id: the books' median home win probability (vig removed book by book) and the
+    best moneyline price on each side."""
+    cols = ["game_id", "book_prob_home", "best_home_ml", "best_away_ml"]
+    if odds is None or odds.empty:
+        return pd.DataFrame(columns=cols)
+    o = odds[(odds["snapshot_label"] == label) & odds["game_id"].notna()].copy()
+    for c in ("ml_home", "ml_away"):
+        o[c] = pd.to_numeric(o[c], errors="coerce")
+    o = o.dropna(subset=["ml_home", "ml_away"])
+    if o.empty:
+        return pd.DataFrame(columns=cols)
+    o["game_id"] = o["game_id"].astype(str)
+    o = o[o["snapshot_utc"] == o.groupby("game_id")["snapshot_utc"].transform("max")]
+    o["p"] = devig_pair(o["ml_home"], o["ml_away"])
+    return pd.DataFrame([{"game_id": gid, "book_prob_home": float(g["p"].median()), "best_home_ml": _best(g["ml_home"]),
+                          "best_away_ml": _best(g["ml_away"])} for gid, g in o.groupby("game_id")], columns=cols)
+
+
+def _logit(p):
+    p = np.clip(np.asarray(p, float), 0.02, 0.98)
+    return np.log(p / (1 - p))
+
+
+def adjust_win_prob(p_model, p_book, trust: float):
+    """The book's probability moved toward the model's by `trust` (0 = the book's, 1 = the model's), in log odds."""
+    b = _logit(p_book)
+    return 1.0 / (1.0 + np.exp(-(b + trust * (_logit(p_model) - b))))
+
+
+def fit_ml_trust(p_model, p_book, home_won) -> float:
+    """How far the model's disagreements with the book deserve to be followed, judged by past results:
+    the posterior mode of the single weight in adjust_win_prob, kept between 0 and 1."""
+    mean, sd = ML_TRUST_PRIOR
+    b, y = _logit(p_book), np.asarray(home_won, float)
+    x = _logit(p_model) - b
+    ok = np.isfinite(b) & np.isfinite(x) & np.isfinite(y)
+    b, x, y = b[ok], x[ok], y[ok]
+    w = mean
+    for _ in range(25):   # the log posterior is concave, so Newton steps settle quickly
+        p = 1.0 / (1.0 + np.exp(-(b + w * x)))
+        step = (np.sum(x * (y - p)) - (w - mean) / sd ** 2) / (np.sum(x ** 2 * p * (1 - p)) + 1 / sd ** 2)
+        w += step
+        if abs(step) < 1e-8:
+            break
+    return float(np.clip(w, 0.0, 1.0))
+
+
+def walk_forward_trust(df: pd.DataFrame) -> pd.Series:
+    """The trust each game would have been bet with: fitted only on games from earlier dates."""
+    ok = df["ml_result"].isin(["home_win", "away_win"]) & df["book_prob_home"].notna() & df["model_prob_home_win"].notna()
+    out = pd.Series(ML_TRUST_PRIOR[0], index=df.index, dtype=float)
+    for day in df["game_date"].unique():
+        past = df[ok & (df["game_date"] < day)]
+        if len(past):
+            out[df["game_date"] == day] = fit_ml_trust(past["model_prob_home_win"], past["book_prob_home"], past["ml_result"] == "home_win")
+    return out
+
+
+def bet_at_or_better(p: float, min_ev: float = 0.0) -> float:
+    """The worst American price that still returns min_ev per unit at win probability p."""
+    if p is None or not np.isfinite(p) or not 0 < p < 1:
+        return np.nan
+    b = (1.0 + min_ev) / p - 1.0
+    raw = 100.0 * b if b >= 1.0 else -100.0 / b
+    price = float(np.ceil(raw - 1e-9))          # rounded toward the bettor
+    return 100.0 if -100.0 < price < 100.0 else price
+
+
+def ml_choice(p_home, price_home, price_away) -> dict | None:
+    """The better side of a moneyline by expected value, at an (adjusted) home win probability."""
+    if pd.isna(p_home) or pd.isna(price_home) or pd.isna(price_away):
+        return None
+    best = None
+    for side, p, price in (("home", p_home, price_home), ("away", 1 - p_home, price_away)):
+        b = float(american_to_decimal([price]).iloc[0]) - 1.0
+        ev = p * (b + 1.0) - 1.0
+        if best is None or ev > best["ev"]:
+            best = {"side": side, "p_win": float(p), "price": float(price), "ev": float(ev),
+                    "kelly": float(min(max(0.0, ev / b) * KELLY_FRACTION, KELLY_CAP))}
+    return best
+
+
+def ml_backtest(graded: pd.DataFrame, min_ev: float = 0.03) -> dict:
+    """Flat 1-unit moneyline bets at the best price, each judged with only earlier games' results."""
+    bets, n = [], 0
+    for _, r in graded.iterrows():
+        c = ml_choice(r.get("ml_prob_home_adj"), r.get("best_home_ml"), r.get("best_away_ml"))
+        if c is None or r["ml_result"] not in ("home_win", "away_win"):
+            continue
+        n += 1
+        if c["ev"] >= min_ev:
+            won = r["ml_result"] == f"{c['side']}_win"
+            bets.append({"won": won, "profit": bet_profit(won, c["price"]), "ev": c["ev"], "p": c["p_win"],
+                         "be": float(american_to_prob([c["price"]]).iloc[0])})
+    b = pd.DataFrame(bets)
+    mean = lambda col: float(b[col].mean() * 100) if len(b) else np.nan  # noqa: E731
+    return {"n_games": n, "n_bets": len(b), "win_rate": mean("won"), "breakeven": mean("be"), "roi": mean("profit"),
+            "avg_ev": mean("ev"), "units": float(b["profit"].sum()) if len(b) else 0.0}
+
+
+def winner_tracker(graded: pd.DataFrame) -> pd.DataFrame:
+    """One row per game both the model and the book had a favorite in, oldest first: who each picked,
+    who was right, and the model's running lead in correct winners."""
+    g = graded[graded["ml_result"].isin(["home_win", "away_win"])].dropna(subset=["model_prob_home_win", "book_prob_home"])
+    g = g[(g["model_prob_home_win"] != 0.5) & (g["book_prob_home"] != 0.5)].sort_values(["game_date", "game_id"]).reset_index(drop=True)
+    home = g["ml_result"] == "home_win"
+    m, b = g["model_prob_home_win"] > 0.5, g["book_prob_home"] > 0.5
+    return g.assign(model_pick=np.where(m, g["home_team"], g["away_team"]), book_pick=np.where(b, g["home_team"], g["away_team"]),
+                    winner=np.where(home, g["home_team"], g["away_team"]), model_right=m == home, book_right=b == home,
+                    lead=((m == home).astype(int) - (b == home).astype(int)).cumsum(),
+                    model_sq=(g["model_prob_home_win"] - home) ** 2, book_sq=(g["book_prob_home"] - home) ** 2)

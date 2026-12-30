@@ -1,0 +1,71 @@
+name: Android app
+
+# Builds NBAX.apk. On main it becomes the latest release: /releases/latest/download/NBAX.apk
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ["android/**", "docs/**", ".github/workflows/android.yml"]
+  pull_request:
+    paths: ["android/**", "docs/**", ".github/workflows/android.yml"]
+
+permissions:
+  contents: write
+
+concurrency:
+  group: android-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      NBAX_VERSION: ${{ github.run_number }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.11.1"
+
+      # Optional secrets. With them every APK has the same signature and installs over the last one; without
+      # them each build gets a throwaway key, and the old app has to be uninstalled before a newer one installs.
+      - name: Load the signing key
+        env:
+          KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_B64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+        run: |
+          [ -z "$KEYSTORE_B64" ] && echo "No signing secrets; using a throwaway key" && exit 0
+          echo "$KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/nbax.jks"
+          echo "NBAX_KEYSTORE=$RUNNER_TEMP/nbax.jks" >> "$GITHUB_ENV"
+          echo "NBAX_KEYSTORE_PASSWORD=$KEYSTORE_PASSWORD" >> "$GITHUB_ENV"
+
+      - name: Build
+        working-directory: android
+        run: gradle --no-daemon assembleRelease
+
+      - name: Check the package
+        run: |
+          mv android/app/build/outputs/apk/release/app-release.apk NBAX.apk
+          TOOLS=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)
+          "$TOOLS/apksigner" verify --verbose NBAX.apk | head -4
+          "$TOOLS/aapt" dump badging NBAX.apk | grep -E "^package|sdkVersion|targetSdk|application-label:"
+          unzip -l NBAX.apk | grep -E "assets/(index.html|app.js|app.css|plotly)"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: NBAX-apk
+          path: NBAX.apk
+
+      - name: Release
+        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "app-v$NBAX_VERSION" NBAX.apk --title "NBAX $NBAX_VERSION" --latest \
+            --notes "Download **NBAX.apk** below on your Android phone and open it to install. The app loads new predictions by itself; you only need a newer APK when the app itself changes."
