@@ -1,0 +1,2 @@
+{"name": "NBAX", "short_name": "NBAX", "start_url": "./", "display": "standalone", "background_color": "#060708", "theme_color": "#060708",
+ "icons": [{"src": "icon.svg", "sizes": "any", "type": "image/svg+xml"}]}

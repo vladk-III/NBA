@@ -64,6 +64,7 @@ def test_rest_days_and_new_columns():
 
 def test_merge_into_history_keeps_other_seasons_untouched():
     h = pd.read_csv(HISTORICAL, dtype={"game_id": str})
+    h = h[h["season"] == "2025-26"].reset_index(drop=True)   # the file also grows with the current season
     new = pd.DataFrame([{**{c: 0.0 for c in features.COLUMNS}, "game_id": "0022600001",
                          "game_date": "2026-10-20", "season": "2026-27", "game_type": "regular"}])
     out = features.merge_into_history(h, new)
@@ -247,3 +248,28 @@ def test_refuses_to_rebuild_legacy_season(tmp_path, monkeypatch):
     games = pd.DataFrame(columns=espn.GAME_COLUMNS)
     with pytest.raises(RuntimeError):
         collect_nba.rebuild_history(games, pd.DataFrame(columns=espn.LOG_COLUMNS), "2025-26", "2026-02-20")
+
+
+def test_resolve_due():
+    import collect_nba as c
+    games = pd.DataFrame([
+        {"game_id": "y", "game_date": "2026-12-29", "tipoff_utc": "2026-12-30T00:00Z", "game_status": 3, "postponed": False},
+        {"game_id": "a", "game_date": "2026-12-30", "tipoff_utc": "2026-12-30T18:00Z", "game_status": 1, "postponed": False},
+        {"game_id": "b", "game_date": "2026-12-30", "tipoff_utc": "2026-12-31T00:00Z", "game_status": 1, "postponed": False},
+        {"game_id": "c", "game_date": "2026-12-30", "tipoff_utc": "2026-12-31T00:30Z", "game_status": 1, "postponed": False},
+        {"game_id": "d", "game_date": "2026-12-30", "tipoff_utc": "2026-12-31T00:30Z", "game_status": 1, "postponed": False},
+        {"game_id": "e", "game_date": "2026-12-30", "tipoff_utc": "2026-12-31T03:00Z", "game_status": 1, "postponed": False}])
+    hist = pd.DataFrame({"game_id": ["y", "a", "b", "c", "d", "e"]})
+    at = lambda h, m=0, d=30: datetime(2026, 12, d, h, m, tzinfo=timezone.utc)  # noqa: E731
+    due = lambda now, done=(), hh=hist, gg=games: c.resolve_due(gg, hh, now, lambda label, day: label in done)  # noqa: E731
+    assert due(at(13)) is None                                  # 8 AM ET: nothing yet
+    assert due(at(13), hh=hist.iloc[:1]) == "postgame"          # today's games have no stats rows
+    assert due(at(14, 30)) == "morning"                         # 9:30 AM ET
+    assert due(at(22, 20)) == "morning"                         # a missed morning comes before closing
+    assert due(at(22, 10), {"morning"}) is None                 # closing waits for 1h45 before the 7 PM tips
+    assert due(at(22, 20), {"morning"}) == "closing"
+    assert due(at(22, 20), {"morning", "closing"}) is None
+    late = games.assign(game_status=[1, 1, 1, 1, 1, 1])         # last night's game isn't final
+    assert due(at(6), gg=late) is None                          # 1 AM ET: West Coast games may still be on
+    assert due(at(8, 30), gg=late) == "postgame"
+    assert due(at(4, d=31), {"morning", "closing"}) is None     # every game has tipped

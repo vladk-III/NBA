@@ -350,7 +350,7 @@ def _best(prices: pd.Series) -> float:
 # delta (R_t = C_{t-1}/delta); the residual variance is discounted by beta. Each particle keeps
 # an analytic Kalman state for theta; particles are reweighted by the one-step predictive
 # likelihood and systematically resampled when the ESS drops.
-BPS_DEFAULTS = {"particles": 1000, "samples": 2000, "delta": 0.99, "beta": 0.99}
+BPS_DEFAULTS = {"particles": 2000, "samples": 2000, "delta": 0.9, "beta": 0.9}
 BPS_PRIOR_DOF = 7.0
 BPS_ESS_FRAC = 0.5
 BPS_PRIOR_INTERCEPT_SD = 5.0
@@ -1030,9 +1030,11 @@ try:
     DRIVE_BASE = Path("/content/drive/MyDrive/Stonks") / "Basketball/NBA/2026-27"
 except Exception:
     DRIVE_BASE = Path("./NBA_Betting_Engine")
+if os.environ.get("NBA_STATE_DIR"):   # GitHub Actions (model/auto_pipeline.py)
+    DRIVE_BASE = Path(os.environ["NBA_STATE_DIR"])
 STATE_DIR = DRIVE_BASE / "nba_model_state"
 STATE_DIR.mkdir(parents=True, exist_ok=True)
-PREDICTIONS_HISTORY_PATH = DRIVE_BASE / "predictions_history.csv"
+PREDICTIONS_HISTORY_PATH = Path(os.environ.get("NBA_PREDICTIONS_PATH") or DRIVE_BASE / "predictions_history.csv")
 BUNDLE_PATH = STATE_DIR / "model_bundle.pkl"
 BPS_BUNDLE_PATH = STATE_DIR / "bps_bundle.pkl"
 
@@ -1426,10 +1428,12 @@ HISTORY_COLS = (["game_id", "game_date", "season", "home_team", "away_team"]
                    "over_price", "under_price", "best_over_price", "best_under_price",
                    "home_price", "away_price", "best_home_price", "best_away_price", "kalshi_total",
                    "kalshi_home_margin", "edge_total", "edge_margin", "edge_total_z", "edge_margin_z", "total_tier", "spread_tier",
-                   "model_prob_over", "model_prob_home_cover", "total_draws_json", "margin_draws_json", "predicted_at"])
+                   "model_prob_over", "model_prob_home_cover", "total_draws_json", "margin_draws_json", "predicted_at",
+                   "model_prob_home_win"])
 
 
-def run_predictions_pipeline(set_progress, game_date, n_samples, n_particles, delta, beta):
+def run_predictions_pipeline(set_progress, game_date, n_samples, n_particles, delta, beta, game_ids=None):
+    """Forecast a date's unplayed games and log them; game_ids limits it to those games."""
     n_samples = _clean(n_samples, core.BPS_DEFAULTS["samples"], 200, 100000, int)
     n_particles = _clean(n_particles, core.BPS_DEFAULTS["particles"], 50, 20000, int)
     delta = _clean(delta, core.BPS_DEFAULTS["delta"], 0.5, 1.0)
@@ -1447,6 +1451,8 @@ def run_predictions_pipeline(set_progress, game_date, n_samples, n_particles, de
     open_games = feats[feats["total_points"].isna()]
     today = datetime.now(EASTERN).strftime("%Y-%m-%d")
     target = str(game_date)[:10] if game_date else today
+    if game_ids is not None:
+        open_games = open_games[open_games["game_id"].isin(set(game_ids))]
     slate = open_games[open_games["game_date"] == target]
     if slate.empty:
         later = sorted(d for d in open_games["game_date"].unique() if d >= today)
@@ -1492,6 +1498,7 @@ def run_predictions_pipeline(set_progress, game_date, n_samples, n_particles, de
                 rec[f"edge_{name}"] = float(pool.mean() - line) if pd.notna(line) else np.nan
                 rec[f"edge_{name}_z"] = rec[f"edge_{name}"] / float(pool.std()) if pd.notna(line) else np.nan
                 rec[f"{name}_draws_json"] = json.dumps(np.round(pool[:MAX_STORED_DRAWS], 1).tolist())
+            rec["model_prob_home_win"] = float((pool_m > 0).mean())
             rec["model_prob_over"] = float((pool_t > r["line_total"]).mean()) if pd.notna(r["line_total"]) else np.nan
             rec["model_prob_home_cover"] = (float((pool_m > r["line_implied_home_margin"]).mean())
                                             if pd.notna(r["line_implied_home_margin"]) else np.nan)
@@ -1982,6 +1989,8 @@ def render_results(store, basis):
     if df is None or df.empty:
         return strip, best_bets(None), edge_board(None, basis), ""
     df["Game"] = df["away_team"] + " @ " + df["home_team"]
+    if "model_prob_home_win" not in df:
+        df["model_prob_home_win"] = np.nan
     tot_col, mar_col = f"combined_total_{basis}", f"combined_margin_{basis}"
     tot = pd.DataFrame({"Game": df["Game"],
                         **{AGENT_NAMES[a]: df[f"{a}_total_mean"].round(1) for a in AGENTS},
@@ -1998,6 +2007,7 @@ def render_results(store, basis):
                         "Line": fs("line_implied_home_margin"),
                         "Kalshi": fs("kalshi_home_margin"),
                         "P(Home Covers)": (df["model_prob_home_cover"] * 100).round(1),
+                        "P(Home Wins)": (df["model_prob_home_win"] * 100).round(1),
                         "Best Home / Away": [f"{fmt_price(o)} / {fmt_price(u)}" for o, u in zip(df["best_home_price"], df["best_away_price"])],
                         "Edge": df["spread_tier"]})
     bold = [{"if": {"column_id": f"BPS ({basis.title()})"}, "fontWeight": "bold", "color": theme["accent"], "backgroundColor": HIGHLIGHT}]

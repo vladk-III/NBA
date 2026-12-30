@@ -8,6 +8,8 @@ Idempotent pipeline run by GitHub Actions:
             the pre-game cumulative stats (including rows for today's games).
   morning   Everything postgame does, plus a morning odds + Kalshi snapshot.
   closing   Everything postgame does, plus a near-tipoff odds + Kalshi snapshot.
+  due       Whichever of the above is due right now, or nothing. Run often by the schedule,
+            because GitHub starts scheduled runs hours late.
   validate  One-off check that ESPN box score fields match the source the
             historical CSV was built from.
 
@@ -18,7 +20,7 @@ import argparse
 import logging
 import os
 import sys
-from datetime import date, datetime, timedelta, timezone
+from datetime import date, datetime, time, timedelta, timezone
 
 import pandas as pd
 
@@ -299,6 +301,38 @@ def run_probe() -> None:
 
 
 # ─── Main ─────────────────────────────────────────────────────────────────
+MORNING_ET = time(9, 30)            # lines are up by then; earlier only for early tips
+MORNING_LEAD = timedelta(minutes=150)
+CLOSING_LEAD = timedelta(minutes=105)
+POSTGAME_ET = time(3, 0)
+
+
+def resolve_due(games: pd.DataFrame, history: pd.DataFrame, now: datetime, snapped) -> str | None:
+    """The run that is due, or None. snapped(label, day) says whether that odds snapshot exists.
+
+    morning   from 9:30 AM ET, or 2.5 hours before an earlier first tip
+    closing   from 1h45 before the first-quartile tip, so most of the slate gets a late line
+    postgame  from 3 AM ET, while a past game has no final score or today's games have no stats row
+    """
+    et = now.astimezone(EASTERN)
+    today = et.strftime("%Y-%m-%d")
+    live = games[games["postponed"].astype(str).str.lower() != "true"]
+    slate = live[live["game_date"] == today]
+    tips = pd.to_datetime(slate["tipoff_utc"], utc=True).sort_values()
+    if (tips > pd.Timestamp(now)).any():
+        morning = datetime.combine(et.date(), MORNING_ET, tzinfo=EASTERN)
+        if now >= min(morning, tips.iloc[0].to_pydatetime() - MORNING_LEAD) and not snapped("morning", today):
+            return "morning"
+        early = tips.iloc[(len(tips) - 1) // 4].to_pydatetime()
+        if now >= early - CLOSING_LEAD and not snapped("closing", today):
+            return "closing"
+    if et.time() >= POSTGAME_ET:
+        unfinished = (live["game_date"] < today) & (pd.to_numeric(live["game_status"]) != 3)
+        if unfinished.any() or not set(slate["game_id"]) <= set(history["game_id"]):
+            return "postgame"
+    return None
+
+
 def resolve_mode(mode: str, now: datetime) -> str:
     if mode != "auto":
         return mode
@@ -319,7 +353,7 @@ def set_output(**kwargs) -> None:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--mode", default="auto", choices=["auto", "postgame", "morning", "closing", "validate", "probe"])
+    parser.add_argument("--mode", default="auto", choices=["auto", "due", "postgame", "morning", "closing", "validate", "probe"])
     parser.add_argument("--date", help="Override today's date (ET), YYYY-MM-DD")
     parser.add_argument("--force", action="store_true", help="Take snapshots even if already taken today")
     parser.add_argument("--sample", type=int, default=40, help="Games to check in validate mode")
@@ -328,7 +362,15 @@ def main() -> int:
 
     now = datetime.now(timezone.utc)
     today = args.date or now.astimezone(EASTERN).strftime("%Y-%m-%d")
-    mode = resolve_mode(args.mode, now)
+    if args.mode == "due":
+        mode = resolve_due(read_csv(GAMES_FILE, espn.GAME_COLUMNS), read_csv(HISTORICAL_FILE, features.COLUMNS), now,
+                           lambda label, day: already_snapped(ODDS_FILE, odds.COLUMNS, label, day))
+        if mode is None:
+            LOG.info("Nothing is due")
+            set_output(collected="false", mode="none", date=today)
+            return 0
+    else:
+        mode = resolve_mode(args.mode, now)
     LOG.info("Mode %s for %s", mode, today)
 
     if mode == "probe":

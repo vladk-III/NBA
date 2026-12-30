@@ -1,0 +1,32 @@
+plugins { id "com.android.application" }
+
+def keystore = System.getenv("NBAX_KEYSTORE")   // set by the workflow when the signing secrets exist
+
+android {
+    namespace "io.github.vladkiii.nbax"
+    compileSdk 35
+    defaultConfig {
+        applicationId "io.github.vladkiii.nbax"
+        minSdk 26
+        targetSdk 35
+        versionCode((System.getenv("NBAX_VERSION") ?: "1") as int)
+        versionName "1.${versionCode}"
+    }
+    // The app's pages are the website's own files, so the two can't differ.
+    sourceSets.main.assets.srcDirs = ["../../docs"]
+    compileOptions { sourceCompatibility JavaVersion.VERSION_17; targetCompatibility JavaVersion.VERSION_17 }
+    if (keystore) {
+        signingConfigs { release {
+            storeFile file(keystore)
+            storePassword System.getenv("NBAX_KEYSTORE_PASSWORD")
+            keyAlias "nbax"
+            keyPassword System.getenv("NBAX_KEYSTORE_PASSWORD")
+        } }
+    }
+    buildTypes { release {
+        minifyEnabled false
+        signingConfig keystore ? signingConfigs.release : signingConfigs.debug
+    } }
+}
+
+dependencies { implementation "androidx.webkit:webkit:1.12.1" }

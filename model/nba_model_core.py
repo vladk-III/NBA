@@ -266,7 +266,7 @@ def _best(prices: pd.Series) -> float:
 # delta (R_t = C_{t-1}/delta); the residual variance is discounted by beta. Each particle keeps
 # an analytic Kalman state for theta; particles are reweighted by the one-step predictive
 # likelihood and systematically resampled when the ESS drops.
-BPS_DEFAULTS = {"particles": 1000, "samples": 2000, "delta": 0.99, "beta": 0.99}
+BPS_DEFAULTS = {"particles": 2000, "samples": 2000, "delta": 0.9, "beta": 0.9}
 BPS_PRIOR_DOF = 7.0
 BPS_ESS_FRAC = 0.5
 BPS_PRIOR_INTERCEPT_SD = 5.0
