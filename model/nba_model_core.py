@@ -152,6 +152,15 @@ def american_to_decimal(odds):
     return pd.Series(np.where(o < 0, 1.0 + 100.0 / -o, 1.0 + o / 100.0), index=o.index).where(o.notna())
 
 
+def prob_to_american(p: float) -> str:
+    """Implied break-even American odds string for a win probability p in (0, 1)."""
+    if p is None or not np.isfinite(p) or p <= 0.0 or p >= 1.0:
+        return "—"
+    if p >= 0.5:
+        return f"{-int(round(100.0 * p / (1.0 - p)))}"
+    return f"+{int(round(100.0 * (1.0 - p) / p))}"
+
+
 def devig_pair(price_a, price_b):
     """Fair probability of side A from the two prices of one market (multiplicative de-vig)."""
     pa, pb = american_to_prob(price_a), american_to_prob(price_b)
@@ -402,6 +411,15 @@ def spread_result(actual_margin, line_spread_home):
     return "home_cover" if net > 0 else "away_cover"
 
 
+def ml_result(actual_margin):
+    """Straight-up winner from the home team's margin."""
+    if pd.isna(actual_margin):
+        return None
+    if actual_margin == 0:
+        return "push"
+    return "home_win" if actual_margin > 0 else "away_win"
+
+
 def bet_profit(won, price) -> float:
     """Profit in units for a 1-unit stake: won True/False, or None for a push."""
     if won is None or pd.isna(price):
@@ -553,3 +571,85 @@ def backtest(prep: pd.DataFrame, conf_level: float = 0.55, use_best_price: bool 
         }
     out["calls"] = pd.DataFrame(rows, columns=["market", "game_id", "call", "result"])
     return out
+
+
+WIN_PROB_BINS = [0.50, 0.55, 0.60, 0.65, 0.70, 1.0001]
+WIN_PROB_LABELS = ["50–55%", "55–60%", "60–65%", "65–70%", "70%+"]
+
+
+def accuracy_by_win_prob(graded: pd.DataFrame, market: str = "total", use_best_price: bool = True) -> dict:
+    """Group graded non-push games by the BPS model's predicted win probability for its favored
+    side (>= 50%) and compute realized win rate, calibration gap, flat-bet ROI (or break-even
+    fair odds for moneyline), and overall Expected Calibration Error (ECE).
+
+    market: 'total' (O/U), 'margin' (ATS), or 'moneyline' (straight-up winner)."""
+    if graded is None or graded.empty:
+        return {"table": pd.DataFrame(), "ece": np.nan, "n": 0}
+    has_prices = market in ("total", "margin")
+    if market == "total":
+        p_col, res_col, yes, no = "model_prob_over", "total_result", "over", "under"
+        px_hi, px_lo = ("best_over_price", "best_under_price") if use_best_price else ("over_price", "under_price")
+    elif market == "margin":
+        p_col, res_col, yes, no = "model_prob_home_cover", "spread_result", "home_cover", "away_cover"
+        px_hi, px_lo = ("best_home_price", "best_away_price") if use_best_price else ("home_price", "away_price")
+    elif market == "moneyline":
+        p_col, res_col, yes, no = "model_prob_home_win", "ml_result", "home_win", "away_win"
+        px_hi, px_lo = None, None
+    else:
+        raise ValueError(f"Unknown market: {market}")
+
+    if p_col not in graded.columns or res_col not in graded.columns:
+        return {"table": pd.DataFrame(), "ece": np.nan, "n": 0}
+
+    g = graded[graded[res_col].isin([yes, no])].dropna(subset=[p_col]).copy()
+    if g.empty:
+        return {"table": pd.DataFrame(), "ece": np.nan, "n": 0}
+
+    p = g[p_col].astype(float)
+    pick_hi = p >= 0.5
+    g["pred_win_prob"] = np.where(pick_hi, p, 1.0 - p).clip(0.5, 1.0)
+    g["won"] = np.where(pick_hi, g[res_col] == yes, g[res_col] == no).astype(float)
+
+    if has_prices:
+        hi_prices = g[px_hi] if px_hi in g.columns else pd.Series(np.nan, index=g.index)
+        lo_prices = g[px_lo] if px_lo in g.columns else pd.Series(np.nan, index=g.index)
+        taken_px = pd.Series(np.where(pick_hi, hi_prices, lo_prices), index=g.index).fillna(-110.0)
+        g["profit"] = [bet_profit(bool(w), px) for w, px in zip(g["won"], taken_px)]
+
+    g["bin"] = pd.cut(g["pred_win_prob"], bins=WIN_PROB_BINS, labels=WIN_PROB_LABELS, right=False, include_lowest=True)
+
+    rows = []
+    ece_num = 0.0
+    total_n = len(g)
+    for lbl in WIN_PROB_LABELS:
+        sub = g[g["bin"] == lbl]
+        n = len(sub)
+        if n == 0:
+            row = {
+                "Pred Win %": lbl, "Games": 0, "Avg Pred %": np.nan,
+                "Actual Win %": np.nan, "Diff (pts)": np.nan,
+            }
+            if has_prices:
+                row["Flat ROI %"] = np.nan
+            else:
+                row["Fair Odds"] = "—"
+            rows.append(row)
+            continue
+        avg_pred = float(sub["pred_win_prob"].mean() * 100.0)
+        actual_win = float(sub["won"].mean() * 100.0)
+        diff = actual_win - avg_pred
+        ece_num += (n / total_n) * abs(diff)
+        row = {
+            "Pred Win %": lbl,
+            "Games": int(n),
+            "Avg Pred %": round(avg_pred, 1),
+            "Actual Win %": round(actual_win, 1),
+            "Diff (pts)": round(diff, 1),
+        }
+        if has_prices:
+            row["Flat ROI %"] = round(float(sub["profit"].mean() * 100.0), 1)
+        else:
+            row["Fair Odds"] = prob_to_american(actual_win / 100.0)
+        rows.append(row)
+
+    return {"table": pd.DataFrame(rows), "ece": float(ece_num), "n": int(total_n)}

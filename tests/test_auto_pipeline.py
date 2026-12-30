@@ -22,3 +22,18 @@ def test_games_to_predict():
     assert ap.games_to_predict(games, lines, empty, now) == ["b", "c"]     # a tipped, d has no line, e is tomorrow
     logged = pd.DataFrame({"game_id": ["b", "c"], "combined_total_mean": [221.0, None]})
     assert ap.games_to_predict(games, lines, logged, now) == ["c"]         # c was logged before its line came
+
+
+def test_export_is_plain_json():
+    import json
+    import numpy as np
+    import plotly.graph_objects as go
+    import sys
+    from pathlib import Path
+    sys.path.insert(0, str(Path(__file__).parent.parent / "model"))
+    import auto_pipeline as ap
+    fig = go.Figure(go.Scattergl(y=[1.0, np.nan, 2.123456789]))   # a list; plotly packs arrays as base64, which plotly.js reads
+    out = ap.figure(ap.plain({"figure": fig}))["figure"]
+    assert out["data"][0]["type"] == "scatter" and out["data"][0]["y"] == [1.0, None, 2.1235]
+    assert out["layout"]["template"] == ap.TEMPLATE
+    json.dumps(out, allow_nan=False)

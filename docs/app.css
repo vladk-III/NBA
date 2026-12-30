@@ -18,6 +18,8 @@ select.field { appearance: none; max-width: 100%; padding-right: 32px;
 .tbl table { border-collapse: collapse; width: 100%; }
 .tbl th button { all: unset; cursor: pointer; white-space: nowrap; }
 .tbl td { white-space: nowrap; }
+.filter { width: 100%; min-width: 72px; background: var(--shell); color: var(--text); border: 1px solid var(--line); border-radius: 6px; padding: 5px 7px; font: 500 13px var(--body); }
+.filter:focus-visible { outline: 2px solid var(--lime); }
 .pager { display: flex; justify-content: flex-end; align-items: center; gap: 12px; padding: 8px; font-size: 13px; color: var(--soft); }
 .pager button { background: var(--shell); color: var(--text); border: 1px solid var(--line); border-radius: 8px; min-width: 36px; height: 32px; }
 .pager button:disabled { opacity: .35; }
@@ -25,5 +27,6 @@ select.field { appearance: none; max-width: 100%; padding-right: 32px;
 .busy { opacity: .45; transition: opacity .15s; }
 .main, .panel, .inner { max-width: 100%; }
 @media (max-width: 600px) { .grid-even { grid-template-columns: minmax(0, 1fr) !important; } #ev-slider-box, #ci-slider-box { min-width: 0 !important; flex-basis: 100% !important; }
-  .field-wrap { max-width: 100%; }
+  .field-wrap { max-width: 100%; } .ae-stat-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
   .topbar { justify-content: space-between; } .nav { order: 3; flex: 1 0 100%; justify-content: space-between; } .nav-tab { padding: 10px 6px !important; } .top-chip { padding: 6px 9px; font-size: 12px; } }
+.pager[hidden], #notice[hidden] { display: none; }

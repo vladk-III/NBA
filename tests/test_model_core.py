@@ -211,3 +211,19 @@ def test_kalshi_implied_home_margin():
     # BOS by over 6.5 at 40% -> BOS median margin 6.5 + 12.5 z(0.4), so the home margin is its negative.
     assert k.loc["g2", "kalshi_home_margin"] == pytest.approx(-(6.5 + core.KALSHI_SPREAD_SIGMA * NormalDist().inv_cdf(0.4)))
     assert core.kalshi_lines(pd.DataFrame(rows), "morning", "spread").empty
+
+
+def test_moneyline_result_and_win_prob_calibration():
+    assert core.ml_result(3) == "home_win" and core.ml_result(-1) == "away_win" and core.ml_result(np.nan) is None
+    assert core.prob_to_american(0.6) == "-150" and core.prob_to_american(0.4) == "+150"
+    g = pd.DataFrame({"model_prob_home_win": [0.62, 0.64, 0.35, 0.9], "ml_result": ["home_win", "away_win", "away_win", "home_win"],
+                      "model_prob_over": [0.58, 0.41, 0.56, 0.5], "total_result": ["over", "over", "push", "under"],
+                      "best_over_price": [100, -110, -110, -110], "best_under_price": [-110] * 4})
+    ml = core.accuracy_by_win_prob(g, "moneyline")
+    row = ml["table"].set_index("Pred Win %")
+    # 0.35 at home is a 65% call on the away side.
+    assert ml["n"] == 4 and row.loc["60–65%", "Games"] == 2 and row.loc["65–70%", "Actual Win %"] == 100.0
+    assert row.loc["60–65%", "Actual Win %"] == 50.0
+    tot = core.accuracy_by_win_prob(g, "total")
+    assert tot["n"] == 3                                        # the push is left out
+    assert tot["table"].set_index("Pred Win %").loc["55–60%", "Flat ROI %"] == 0.0   # one win at +100, one loss

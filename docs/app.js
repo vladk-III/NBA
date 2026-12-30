@@ -142,18 +142,32 @@ function fillSelect(el, opts, value) {
   state.controls[el.id] = el.value;
 }
 
-/* DataTable: sorting, paging and the filter_query rules the dashboard uses for highlighting. */
+/* DataTable: sorting, paging, column filters and the filter_query rules the dashboard uses for highlighting. */
+const isNum = (v) => v !== null && v !== undefined && v !== "" && !isNaN(v);
+const compare = { ">": (a, b) => a > b, "<": (a, b) => a < b, ">=": (a, b) => a >= b, "<=": (a, b) => a <= b, "=": (a, b) => a === b, "!=": (a, b) => a !== b };
 function rowTest(query) {
-  const parts = query.split("&&").map((q) => q.trim().match(/^\{(.+?)\}\s*(!=|>=|<=|=|>|<|contains)\s*"?([^"]*)"?$/));
+  const parts = query.split("&&").map((q) => q.trim().match(/^\{(.+?)\}\s*(!=|>=|<=|=|>|<|contains)\s*(?:\{(.+?)\}|"?([^"]*)"?)$/));
   return (row) => parts.every((m) => {
     if (!m) return false;
-    const [, col, op, want] = m, have = row[col];
-    if (op === "=") return String(have) === want;
-    if (op === "!=") return String(have) !== want;
-    if (op === "contains") return String(have).includes(want);
-    if (have === null || have === "" || isNaN(have)) return false;
-    return { ">": +have > +want, "<": +have < +want, ">=": +have >= +want, "<=": +have <= +want }[op];
+    const [, col, op, other, text] = m, have = row[col], want = other ? row[other] : text;
+    if (op === "contains") return String(have ?? "").includes(want);
+    if (op === "=" || op === "!=") return compare[op](String(have), String(want));
+    return isNum(have) && isNum(want) && compare[op](+have, +want);
   });
+}
+/* What a person types above a column: 5, >5, <= 3, != 220 for numbers; any part of the text otherwise. */
+function typedTest(col, typed) {
+  const m = typed.trim().match(/^(!=|>=|<=|=|>|<)?\s*"?(.*?)"?$/), [, op, want] = m, id = col.id;
+  if (!want) return () => true;
+  if (col.type === "numeric" && isNum(want)) return (r) => isNum(r[id]) && compare[op || "="](+r[id], +want);
+  const w = want.toLowerCase();
+  if (op && op !== "=" && op !== "!=") return (r) => compare[op](String(r[id] ?? "").toLowerCase(), w);
+  return (r) => { const has = String(r[id] ?? "").toLowerCase().includes(w); return op === "!=" ? !has : has; };
+}
+function cellText(v, format) {
+  if (v === null || v === undefined || v === "") return (format && format.nully) || "";
+  const fixed = format && /^\.(\d+)f$/.exec(format.specifier || "");
+  return fixed && isNum(v) ? (+v).toFixed(+fixed[1]) : v;
 }
 const sortKey = (v) => {
   if (v === null || v === undefined || v === "" || v === "—") return null;
@@ -163,49 +177,91 @@ const sortKey = (v) => {
 function table(p) {
   const box = document.createElement("div"), size = p.page_size || 250;
   box.className = "tbl";
-  const rules = (p.style_data_conditional || []).map((r) => ({ col: r.if.column_id, test: r.if.filter_query ? rowTest(r.if.filter_query) : () => true,
+  const rules = (p.style_data_conditional || []).map((r) => ({ cols: r.if.column_id && [r.if.column_id].flat(), test: r.if.filter_query ? rowTest(r.if.filter_query) : () => true,
     style: Object.fromEntries(Object.entries(r).filter(([k]) => k !== "if")) }));
-  let rows = p.data || [], page = 0, sort = null;
+  const all = p.data || [], typed = {};
+  let rows = all, page = 0, sort = null;
+  const pick = () => {
+    const tests = p.columns.filter((c) => typed[c.id]).map((c) => typedTest(c, typed[c.id]));
+    rows = tests.length ? all.filter((r) => tests.every((t) => t(r))) : [...all];
+    if (sort) rows.sort((x, y) => {
+      const a = sortKey(x[sort.id]), z = sortKey(y[sort.id]);
+      if (a === null || z === null) return (a === null) - (z === null);
+      const d = typeof a === "number" && typeof z === "number" ? a - z : String(a).localeCompare(String(z));
+      return sort.up ? d : -d;
+    });
+    page = 0;
+  };
+  const filters = p.filter_action === "native" && document.createElement("tr");   // kept across redraws, so typing keeps its focus
+  if (filters) for (const c of p.columns) {
+    const td = document.createElement("td"), input = document.createElement("input");
+    setStyle(td, p.style_filter); input.type = "search"; input.className = "filter"; input.id = `${p.id}-filter-${c.id.replace(/\W+/g, "-")}`;
+    input.placeholder = c.type === "numeric" ? "> 5" : "filter…"; input.setAttribute("aria-label", `Filter ${c.name}`);
+    input.oninput = () => { typed[c.id] = input.value; pick(); drawBody(); if (p.id === "archive-table") archiveStats(rows); };
+    td.append(input); filters.append(td);
+  }
+  const t = document.createElement("table"), thead = t.createTHead(), head = thead.insertRow(), body = t.createTBody(), foot = document.createElement("div");
+  if (filters) thead.append(filters);
   const draw = () => {
-    const t = document.createElement("table"), head = t.createTHead().insertRow(), body = t.createTBody();
+    head.replaceChildren();
     for (const c of p.columns) {
       const th = document.createElement("th"), b = document.createElement("button");
       const on = sort && sort.id === c.id;
       b.type = "button"; b.textContent = c.name + (on ? (sort.up ? " ▲" : " ▼") : "");
       b.onclick = () => {
         sort = !on ? { id: c.id, up: true } : sort.up ? { id: c.id, up: false } : null;
-        rows = !sort ? p.data : [...p.data].sort((x, y) => {
-          const a = sortKey(x[c.id]), z = sortKey(y[c.id]);
-          if (a === null || z === null) return (a === null) - (z === null);
-          const d = typeof a === "number" && typeof z === "number" ? a - z : String(a).localeCompare(String(z));
-          return sort.up ? d : -d;
-        });
-        page = 0; draw();
+        pick(); draw();
       };
       if (on) th.setAttribute("aria-sort", sort.up ? "ascending" : "descending");
       setStyle(th, p.style_header); th.append(b); head.append(th);
     }
+    drawBody();
+  };
+  const drawBody = () => {
+    body.replaceChildren();
     for (const r of rows.slice(page * size, (page + 1) * size)) {
       const tr = body.insertRow();
       for (const c of p.columns) {
         const td = tr.insertCell();
-        td.textContent = r[c.id] ?? ""; setStyle(td, p.style_cell);
-        for (const k of rules) if ((!k.col || k.col === c.id) && k.test(r)) setStyle(td, k.style);
+        td.textContent = cellText(r[c.id], c.format); setStyle(td, p.style_cell);
+        for (const k of rules) if ((!k.cols || k.cols.includes(c.id)) && k.test(r)) setStyle(td, k.style);
       }
     }
-    const pages = Math.ceil(rows.length / size), out = [t];
+    const pages = Math.ceil(rows.length / size);
+    foot.className = "pager"; foot.hidden = pages <= 1; foot.replaceChildren();
     if (pages > 1) {
-      const nav = document.createElement("div"); nav.className = "pager";
       const go = (text, label, to) => {
         const b = document.createElement("button"); b.type = "button"; b.textContent = text; b.setAttribute("aria-label", label);
-        b.disabled = to < 0 || to >= pages; b.onclick = () => { page = to; draw(); }; return b;
+        b.disabled = to < 0 || to >= pages; b.onclick = () => { page = to; drawBody(); }; return b;
       };
-      nav.append(go("‹", "Previous page", page - 1), `${page + 1} / ${pages}`, go("›", "Next page", page + 1)); out.push(nav);
+      foot.append(go("‹", "Previous page", page - 1), `${page + 1} / ${pages}`, go("›", "Next page", page + 1));
     }
-    box.replaceChildren(...out);
   };
+  box.append(t, foot);
   draw();
   return box;
+}
+
+/* The archive's error cards follow its filters, as in Colab (_error_stats and archive_summary_strip). */
+function errorStats(rows, col, book) {
+  const v = rows.map((r) => r[col]).filter(isNum).map(Number).sort((a, b) => a - b), n = v.length;
+  if (!n) return { n, values: Array(5).fill(NaN), beats: NaN };
+  const q = (f) => { const i = f * (n - 1), lo = Math.floor(i); return v[lo] + (v[Math.min(lo + 1, n - 1)] - v[lo]) * (i - lo); };
+  const mean = v.reduce((a, b) => a + b, 0) / n, sd = n > 1 ? Math.sqrt(v.reduce((a, b) => a + (b - mean) ** 2, 0) / (n - 1)) : 0;
+  const decided = book ? rows.filter((r) => isNum(r[col]) && isNum(r[book]) && +r[col] !== +r[book]) : [];
+  return { n, values: [mean, sd, q(0.5), q(0.75) - q(0.25), Math.sqrt(v.reduce((a, b) => a + b * b, 0) / n)],
+    beats: decided.length ? 100 * decided.filter((r) => +r[col] < +r[book]).length / decided.length : NaN };
+}
+function archiveStats(rows) {
+  const cards = document.querySelectorAll("#archive-error-summary .ae-card");
+  [["Book Total AE"], ["Model Total AE", "Book Total AE"], ["Book Line AE"], ["Model Line AE", "Book Line AE"]].forEach(([col, book], i) => {
+    if (!cards[i]) return;
+    const s = errorStats(rows, col, book), cells = cards[i].querySelectorAll(".ae-stat-val"), badge = cards[i].querySelector(".pill");
+    [String(s.n), ...s.values.map((x) => (isNaN(x) ? "—" : x.toFixed(2)))].forEach((x, k) => { cells[k].textContent = x; });
+    if (!book) return;
+    badge.textContent = isNaN(s.beats) ? "No games" : `Beats Book ${s.beats.toFixed(1)}%`;
+    badge.className = isNaN(s.beats) ? "pill" : s.beats >= 50 ? "pill pill--good" : "pill pill--bad";
+  });
 }
 
 /* Charts are drawn once their tab is visible, because Plotly sizes itself to its container. */
@@ -223,6 +279,8 @@ function drawGraphs(root) {
 /* The figures are laid out for a wide screen; on a phone, stack side-by-side panels and shorten cell labels. */
 function narrow(layout, data) {
   layout.margin = { ...layout.margin, r: 10 };
+  if (layout.title && layout.title.text && layout.title.text.length > 40)
+    layout.title = { ...layout.title, text: layout.title.text.replace(" · ", "<br>"), font: { ...layout.title.font, size: 15 } };
   layout.legend = { ...layout.legend, x: 0, xanchor: "left", font: { size: 11 } };
   if (data.some((t) => t.type === "heatmap")) {
     layout.margin.l = 64;
@@ -242,7 +300,7 @@ function narrow(layout, data) {
   } else if (layout.barmode === "group") {
     layout.xaxis = { ...layout.xaxis, tickangle: -60, tickfont: { size: 10 } }; layout.margin.b = 80;
   } else if (layout.title && layout.title.text) {
-    layout.margin.t = Math.max(layout.margin.t || 0, 110); layout.title = { ...layout.title, y: 0.97, yanchor: "top" };
+    layout.margin.t = Math.max(layout.margin.t || 0, 70 + 19 * data.length); layout.title = { ...layout.title, y: 0.97, yanchor: "top" };
   }
 }
 

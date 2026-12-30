@@ -35,6 +35,7 @@ CSV_CACHE_TTL_SEC = 300
 MAX_STORED_DRAWS = 1000          # per game per market in predictions_history.csv (file-size guard)
 AGENTS = ["A", "B", "C"]
 AGENT_NAMES = {"A": "Mod A (Pace×Eff)", "B": "Mod B (Team)", "C": "Mod C (Market)"}
+RHAT_COL = "R\u0302"
 
 import io
 import json
@@ -71,6 +72,7 @@ import arviz as az
 import diskcache
 import plotly.graph_objects as go
 from dash import Dash, html, dcc, Input, Output, State, dash_table, DiskcacheManager, no_update
+from dash.dash_table.Format import Format, Scheme
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 LOG = logging.getLogger("nba_dashboard")
@@ -227,6 +229,13 @@ html, body { background: var(--bg); margin: 0 !important; padding: 0 !important;
 .kpi-label { font-family: var(--display); font-weight: 700; text-transform: uppercase; letter-spacing: .08em; font-size: 13px; color: var(--muted); }
 .kpi-value { font-family: var(--display); font-style: italic; font-weight: 800; font-size: 32px; color: var(--lime); font-variant-numeric: tabular-nums; }
 .kpi-sub { font-size: 12.5px; color: var(--soft); }
+.ae-strip { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 12px; margin-bottom: 14px; }
+.ae-card { background: var(--card); border: 1px solid var(--line); border-radius: 16px; padding: 12px 14px; min-width: 0; }
+.ae-card-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; margin-bottom: 10px; }
+.ae-card-title { font-family: var(--display); font-style: italic; font-weight: 800; text-transform: uppercase; letter-spacing: .04em; font-size: 16px; color: var(--text); }
+.ae-stat-grid { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 6px; }
+.ae-stat-lbl { font-family: var(--display); font-weight: 700; font-size: 11px; letter-spacing: .06em; text-transform: uppercase; color: var(--muted); }
+.ae-stat-val { font-size: 13.5px; font-weight: 700; color: var(--text); font-variant-numeric: tabular-nums; margin-top: 2px; }
 .controls { display: flex; flex-wrap: wrap; gap: 14px 20px; align-items: flex-end; }
 .field-wrap { display: flex; flex-direction: column; gap: 5px; }
 .field-label { font-family: var(--display); font-weight: 700; text-transform: uppercase; letter-spacing: .08em; font-size: 12.5px; color: var(--muted); }
@@ -250,6 +259,7 @@ html, body { background: var(--bg); margin: 0 !important; padding: 0 !important;
 input[type=radio] { accent-color: #C6F432; }
 .Select-control, .Select-menu-outer, .VirtualizedSelectOption { background: var(--card) !important; color: var(--text) !important; border-color: var(--line) !important; }
 .Select-value-label, .Select-placeholder { color: var(--text) !important; }
+.dash-filter input { background: var(--shell) !important; color: var(--text) !important; border: 1px solid var(--line) !important; border-radius: 6px !important; padding: 3px 6px !important; font-family: var(--body) !important; }
 @media (max-width: 600px) { .shell { margin: 8px; padding: 14px 12px 20px; border-radius: 20px; } .topbar { gap: 12px; }
   .bets { grid-template-columns: minmax(0, 1fr); } .grid-even { grid-template-columns: minmax(0, 1fr); } }
 """
@@ -577,10 +587,10 @@ def run_predictions_pipeline(set_progress, game_date, n_samples, n_particles, de
                 rec[f"edge_{name}"] = float(pool.mean() - line) if pd.notna(line) else np.nan
                 rec[f"edge_{name}_z"] = rec[f"edge_{name}"] / float(pool.std()) if pd.notna(line) else np.nan
                 rec[f"{name}_draws_json"] = json.dumps(np.round(pool[:MAX_STORED_DRAWS], 1).tolist())
-            rec["model_prob_home_win"] = float((pool_m > 0).mean())
             rec["model_prob_over"] = float((pool_t > r["line_total"]).mean()) if pd.notna(r["line_total"]) else np.nan
             rec["model_prob_home_cover"] = (float((pool_m > r["line_implied_home_margin"]).mean())
                                             if pd.notna(r["line_implied_home_margin"]) else np.nan)
+            rec["model_prob_home_win"] = float((pool_m > 0.0).mean())
         recs.append(rec)
     out = pd.concat([out, pd.DataFrame(recs, index=out.index)], axis=1)
     for c in HISTORY_COLS:
@@ -640,8 +650,15 @@ def prepare_graded_history(history: pd.DataFrame, hist: pd.DataFrame, odds: pd.D
     g["actual_margin"] = g["home_points"] - g["away_points"]
     g["total_result"] = [core.total_result(a, l) for a, l in zip(g["actual_total"], g["line_total"])]
     g["spread_result"] = [core.spread_result(a, l) for a, l in zip(g["actual_margin"], g["line_spread_home"])]
+    g["ml_result"] = [core.ml_result(a) for a in g["actual_margin"]]
     g["_total_sorted"] = g["total_draws_json"].map(_sorted_draws)
     g["_margin_sorted"] = g["margin_draws_json"].map(_sorted_draws)
+    if "model_prob_home_win" not in g.columns:
+        g["model_prob_home_win"] = np.nan
+    g["model_prob_home_win"] = [
+        core.prob_above(s, 0.0) if pd.isna(v) else v
+        for v, s in zip(g["model_prob_home_win"], g["_margin_sorted"])
+    ]
     g = g.reset_index(drop=True)
     if len(_GRADED_CACHE) > 8:
         _GRADED_CACHE.clear()
@@ -846,7 +863,7 @@ tab3_layout = html.Div([
 tab4_layout = html.Div([
     panel("Sampler health", dcc.Loading(html.Div(id="diag-health"), color=theme["accent"]),
           right=html.Button("Refresh", id="diag-refresh-btn", n_clicks=0, className="btn btn--ghost"),
-          sub="Convergence of each model's last training run: R̂ near 1, plenty of effective draws, no divergences"),
+          sub=f"Convergence of each model's last training run: {RHAT_COL} near 1, plenty of effective draws, no divergences"),
     panel("Trace & mixing", html.Div([
         html.Div([field("Model", dcc.Dropdown(id="diag-model", value="a", clearable=False, searchable=False, style={"width": "240px"},
                                               options=[{"label": "Model A · Pace × efficiency", "value": "a"},
@@ -1068,8 +1085,6 @@ def render_results(store, basis):
     if df is None or df.empty:
         return strip, best_bets(None), edge_board(None, basis), ""
     df["Game"] = df["away_team"] + " @ " + df["home_team"]
-    if "model_prob_home_win" not in df:
-        df["model_prob_home_win"] = np.nan
     tot_col, mar_col = f"combined_total_{basis}", f"combined_margin_{basis}"
     tot = pd.DataFrame({"Game": df["Game"],
                         **{AGENT_NAMES[a]: df[f"{a}_total_mean"].round(1) for a in AGENTS},
@@ -1086,7 +1101,6 @@ def render_results(store, basis):
                         "Line": fs("line_implied_home_margin"),
                         "Kalshi": fs("kalshi_home_margin"),
                         "P(Home Covers)": (df["model_prob_home_cover"] * 100).round(1),
-                        "P(Home Wins)": (df["model_prob_home_win"] * 100).round(1),
                         "Best Home / Away": [f"{fmt_price(o)} / {fmt_price(u)}" for o, u in zip(df["best_home_price"], df["best_away_price"])],
                         "Edge": df["spread_tier"]})
     bold = [{"if": {"column_id": f"BPS ({basis.title()})"}, "fontWeight": "bold", "color": theme["accent"], "backgroundColor": HIGHLIGHT}]
@@ -1111,6 +1125,231 @@ def _accuracy_rows(graded, market):
     return pd.DataFrame(rows)
 
 
+def _format_cal_table(df: pd.DataFrame) -> pd.DataFrame:
+    if df.empty:
+        return df
+    out = pd.DataFrame({"Pred Win %": df["Pred Win %"], "Games": df["Games"]})
+    out["Avg Pred %"] = [f"{v:.1f}%" if pd.notna(v) else "—" for v in df["Avg Pred %"]]
+    out["Actual Win %"] = [f"{v:.1f}%" if pd.notna(v) else "—" for v in df["Actual Win %"]]
+    out["Diff (pts)"] = [f"{v:+.1f}" if pd.notna(v) else "—" for v in df["Diff (pts)"]]
+    if "Flat ROI %" in df.columns:
+        out["Flat ROI %"] = [f"{v:+.1f}%" if pd.notna(v) else "—" for v in df["Flat ROI %"]]
+    elif "Fair Odds" in df.columns:
+        out["Fair Odds"] = df["Fair Odds"]
+    return out
+
+
+def calibration_figure(tot_df: pd.DataFrame, spr_df: pd.DataFrame, ml_df: pd.DataFrame):
+    fig = go.Figure()
+    fig.add_trace(go.Scatter(
+        x=[50, 100], y=[50, 100], mode="lines", name="Perfect calibration",
+        line=dict(color=theme["text_muted"], dash="dash", width=1.5), hoverinfo="skip",
+    ))
+    fig.add_hline(
+        y=52.38, line_dash="dot", line_color=theme["negative"],
+        annotation_text="-110 breakeven (52.4%)",
+    )
+    series = [
+        (tot_df, "Totals (O/U)", theme["accent"], "Flat ROI %", "Flat ROI: %{customdata[3]:+.1f}%"),
+        (spr_df, "Spreads (ATS)", theme["accent2"], "Flat ROI %", "Flat ROI: %{customdata[3]:+.1f}%"),
+        (ml_df, "Moneyline (SU)", theme["colors"][2], "Fair Odds", "Fair odds: %{customdata[3]}"),
+    ]
+    for df, name, color, extra_col, extra_fmt in series:
+        valid = df[df["Games"] > 0] if not df.empty else df
+        if valid.empty:
+            continue
+        sizes = np.clip(valid["Games"].to_numpy(float) * 1.4 + 9, 10, 26)
+        custom = np.column_stack([valid["Pred Win %"], valid["Games"], valid["Diff (pts)"], valid[extra_col]])
+        fig.add_trace(go.Scatter(
+            x=valid["Avg Pred %"], y=valid["Actual Win %"], mode="lines+markers", name=name,
+            line=dict(color=color, width=2.5),
+            marker=dict(size=sizes, color=color, line=dict(width=1.5, color=theme["card_bg"])),
+            customdata=custom,
+            hovertemplate=(
+                f"<b>{name}</b> · Bucket %{{customdata[0]}}<br>"
+                "Avg predicted: %{x:.1f}%<br>"
+                "Actual win rate: %{y:.1f}% (n=%{customdata[1]:.0f})<br>"
+                "Calibration diff: %{customdata[2]:+.1f} pts<br>"
+                f"{extra_fmt}<extra></extra>"
+            ),
+        ))
+    apply_plotly_theme(fig, "BPS calibration · Predicted % win vs. realized win rate")
+    fig.update_layout(height=360, xaxis=dict(title="Average predicted win %", range=[49, 100]),
+                      yaxis=dict(title="Realized win %", range=[30, 102]))
+    return fig
+
+
+def _error_stats(series: pd.Series, benchmark: pd.Series | None = None) -> dict:
+    """Descriptive statistics for non-missing absolute errors."""
+    valid = pd.to_numeric(series, errors="coerce").dropna()
+    n = int(len(valid))
+    if n == 0:
+        return {"n": 0, "mae": np.nan, "sd": np.nan, "median": np.nan, "iqr": np.nan, "rmse": np.nan, "beat_book": np.nan}
+    q25, q75 = np.percentile(valid, [25, 75])
+    beat_pct = np.nan
+    if benchmark is not None:
+        paired = pd.DataFrame({"m": pd.to_numeric(series, errors="coerce"),
+                               "b": pd.to_numeric(benchmark, errors="coerce")}).dropna()
+        decided = paired[paired["m"] != paired["b"]]
+        if len(decided) > 0:
+            beat_pct = float((decided["m"] < decided["b"]).mean() * 100.0)
+    return {
+        "n": n,
+        "mae": float(valid.mean()),
+        "sd": float(valid.std(ddof=1)) if n > 1 else 0.0,
+        "median": float(valid.median()),
+        "iqr": float(q75 - q25),
+        "rmse": float(np.sqrt(np.mean(np.square(valid)))),
+        "beat_book": beat_pct,
+    }
+
+
+def archive_summary_strip(rows: list[dict]) -> html.Div:
+    """Render descriptive statistics cards for Book/Model Total & Spread absolute errors."""
+    if not rows:
+        return html.Div("No rows available for summary statistics.", className="note", style={"marginBottom": "12px"})
+    df_view = pd.DataFrame(rows)
+    for col in ("Book Total AE", "Model Total AE", "Book Line AE", "Model Line AE"):
+        if col not in df_view.columns:
+            df_view[col] = np.nan
+
+    specs = [
+        ("Book Total AE", theme["colors"][3], _error_stats(df_view["Book Total AE"]), "Close / Book"),
+        ("Model Total AE", theme["accent"], _error_stats(df_view["Model Total AE"], df_view["Book Total AE"]), None),
+        ("Book Line AE", theme["colors"][2], _error_stats(df_view["Book Line AE"]), "Morning Line"),
+        ("Model Line AE", theme["accent2"], _error_stats(df_view["Model Line AE"], df_view["Book Line AE"]), None),
+    ]
+
+    fmt_num = lambda v: "—" if v is None or not np.isfinite(v) else f"{v:.2f}"  # noqa: E731
+    cards = []
+    for title, accent, s, tag in specs:
+        if np.isfinite(s["beat_book"]):
+            pill_cls = "pill pill--good" if s["beat_book"] >= 50.0 else "pill pill--bad"
+            badge = html.Span(f"Beats Book {s['beat_book']:.1f}%", className=pill_cls)
+        else:
+            badge = html.Span(tag or "Benchmark", className="pill")
+
+        stats = [
+            ("n", str(s["n"])),
+            ("MAE", fmt_num(s["mae"])),
+            ("SD", fmt_num(s["sd"])),
+            ("Median", fmt_num(s["median"])),
+            ("IQR", fmt_num(s["iqr"])),
+            ("RMSE", fmt_num(s["rmse"])),
+        ]
+        cards.append(html.Div([
+            html.Div([html.Span(title, className="ae-card-title"), badge], className="ae-card-head"),
+            html.Div([
+                html.Div([html.Div(lbl, className="ae-stat-lbl"), html.Div(val, className="ae-stat-val")])
+                for lbl, val in stats
+            ], className="ae-stat-grid"),
+        ], className="ae-card", style={"borderTop": f"3px solid {accent}"}))
+
+    return html.Div(cards, className="ae-strip")
+
+
+def archive_section(graded: pd.DataFrame) -> list:
+    """Build the descriptive statistics summary strip + enhanced Game-by-game archive DataTable."""
+    arch = graded.sort_values("game_date", ascending=False).copy()
+    fs = lambda col: [format_spread_val(v, h, a) for v, h, a in zip(arch[col], arch["home_team"], arch["away_team"])]  # noqa: E731
+
+    ref_book_total = arch["close_total"].combine_first(arch["line_total"])
+    book_total_ae = (arch["actual_total"] - ref_book_total).abs()
+    model_total_ae = (arch["actual_total"] - arch["combined_total_median"]).abs()
+    book_line_ae = (arch["actual_margin"] - arch["line_implied_home_margin"]).abs()
+    model_line_ae = (arch["actual_margin"] - arch["combined_margin_median"]).abs()
+
+    archive = pd.DataFrame({
+        "Date": arch["game_date"],
+        "Game": arch["away_team"] + " @ " + arch["home_team"],
+        "Book Total": arch["line_total"],
+        "Model Total": arch["combined_total_median"].round(1),
+        "Actual Total": arch["actual_total"],
+        "Close Total": arch["close_total"],
+        "Book Total AE": book_total_ae,
+        "Model Total AE": model_total_ae,
+        "Book Line": fs("line_implied_home_margin"),
+        "Model Line": fs("combined_margin_median"),
+        "Actual": fs("actual_margin"),
+        "Book Line AE": book_line_ae,
+        "Model Line AE": model_line_ae,
+    })
+
+    ae_fmt = Format(precision=1, scheme=Scheme.fixed, nully="—")
+    num_fmt = Format(nully="—")
+    ae_cols = {"Book Total AE", "Model Total AE", "Book Line AE", "Model Line AE"}
+    num_cols = {"Book Total", "Model Total", "Actual Total", "Close Total"}
+
+    columns = []
+    for c in archive.columns:
+        if c in ae_cols:
+            columns.append({"name": c, "id": c, "type": "numeric", "format": ae_fmt})
+        elif c in num_cols:
+            columns.append({"name": c, "id": c, "type": "numeric", "format": num_fmt})
+        else:
+            columns.append({"name": c, "id": c, "type": "text"})
+
+    cond = [
+        {"if": {"column_id": list(ae_cols)}, "fontWeight": "600"},
+        {
+            "if": {
+                "filter_query": "{Model Total AE} >= 0 && {Book Total AE} >= 0 && {Model Total AE} < {Book Total AE}",
+                "column_id": "Model Total AE",
+            },
+            "color": theme["positive"],
+            "backgroundColor": HIGHLIGHT,
+        },
+        {
+            "if": {
+                "filter_query": "{Model Line AE} >= 0 && {Book Line AE} >= 0 && {Model Line AE} < {Book Line AE}",
+                "column_id": "Model Line AE",
+            },
+            "color": theme["accent2"],
+            "backgroundColor": "rgba(157, 107, 255, 0.10)",
+        },
+    ]
+
+    records = archive.where(pd.notnull(archive), None).to_dict("records")
+    return [
+        html.Div(id="archive-error-summary", children=archive_summary_strip(records)),
+        html.Div(dash_table.DataTable(
+            id="archive-table",
+            data=records,
+            columns=columns,
+            style_cell=TABLE_STYLE_CELL,
+            style_header=TABLE_STYLE_HEADER,
+            style_filter={
+                "backgroundColor": theme["shell_bg"],
+                "color": theme["text_main"],
+                "border": "none",
+                "borderBottom": f"1px solid {theme['border']}",
+                "padding": "6px 10px",
+                "fontSize": "12px",
+            },
+            sort_action="native",
+            filter_action="native",
+            filter_options={"case": "insensitive"},
+            page_size=15,
+            style_data_conditional=cond,
+            style_table={"overflowX": "auto"},
+            css=[
+                {"selector": ".previous-next-container, .page-number", "rule": f"color: {theme['text_axis']};"},
+                {"selector": "input.current-page", "rule": f"background: {theme['card_bg']}; color: {theme['text_main']};"},
+            ],
+        ), className="inner", style={"padding": "4px 6px"}),
+    ]
+
+
+@app.callback(
+    Output("archive-error-summary", "children"),
+    Input("archive-table", "derived_virtual_data"),
+    Input("archive-table", "data"),
+)
+def update_archive_summary(virtual_rows, all_rows):
+    active_rows = virtual_rows if virtual_rows is not None else all_rows
+    return archive_summary_strip(active_rows or [])
+
+
 @app.callback(Output("performance-results", "children"), Input("refresh-history-btn", "n_clicks"), Input("cm-model-dropdown", "value"))
 def render_performance(n_clicks, cm_model):
     if not PREDICTIONS_HISTORY_PATH.exists():
@@ -1122,26 +1361,47 @@ def render_performance(n_clicks, cm_model):
         return empty_state("No graded games yet.", f"{len(history)} predictions logged; they're graded once final scores land.")
     bss_t, n_t = brier_skill(graded, "model_prob_over", "total_result", "over", "under", "over_price", "under_price")
     bss_s, n_s = brier_skill(graded, "model_prob_home_cover", "spread_result", "home_cover", "away_cover", "home_price", "away_price")
+    cal_t = core.accuracy_by_win_prob(graded, "total")
+    cal_s = core.accuracy_by_win_prob(graded, "margin")
+    cal_ml = core.accuracy_by_win_prob(graded, "moneyline")
     bold = [{"if": {"filter_query": '{Model} contains "BPS"'}, "fontWeight": "bold", "color": theme["accent"], "backgroundColor": HIGHLIGHT}]
-    arch = graded.sort_values("game_date", ascending=False)
-    fs = lambda col: [format_spread_val(v, h, a) for v, h, a in zip(arch[col], arch["home_team"], arch["away_team"])]  # noqa: E731
-    archive = pd.DataFrame({
-        "Date": arch["game_date"], "Game": arch["away_team"] + " @ " + arch["home_team"],
-        "Book Total": arch["line_total"], "Model Total": arch["combined_total_median"].round(1),
-        "Actual Total": arch["actual_total"], "Close Total": arch["close_total"],
-        "Book Line": fs("line_implied_home_margin"), "Model Line": fs("combined_margin_median"), "Actual": fs("actual_margin")})
+    roi_cond = [
+        {"if": {"filter_query": '{Flat ROI %} contains "+"', "column_id": "Flat ROI %"}, "color": theme["positive"], "fontWeight": "bold"},
+        {"if": {"filter_query": '{Flat ROI %} contains "-"', "column_id": "Flat ROI %"}, "color": theme["negative"]},
+    ]
     return [
         html.Div([kpi_card("Totals Brier skill", f"{bss_t:.4f}" if pd.notna(bss_t) else "—",
                            f"P(over) vs de-vigged market · {n_t} games"),
                   kpi_card("Spreads Brier skill", f"{bss_s:.4f}" if pd.notna(bss_s) else "—",
                            f"P(home covers) vs de-vigged market · {n_s} games"),
+                  kpi_card("Totals cal. error (ECE)", f"{cal_t['ece']:.1f} pts" if pd.notna(cal_t["ece"]) else "—",
+                           f"O/U buckets · {cal_t['n']} games"),
+                  kpi_card("Spreads cal. error (ECE)", f"{cal_s['ece']:.1f} pts" if pd.notna(cal_s["ece"]) else "—",
+                           f"ATS buckets · {cal_s['n']} games"),
+                  kpi_card("Moneyline cal. error (ECE)", f"{cal_ml['ece']:.1f} pts" if pd.notna(cal_ml["ece"]) else "—",
+                           f"SU win buckets · {cal_ml['n']} games"),
                   kpi_card("Graded games", f"{len(graded)}", f"{len(history)} predictions logged")], className="kpis"),
-        html.P("Brier skill above 0 means the model's probabilities beat the market's own, with the vig removed using both sides' prices.",
+        html.P("Brier skill above 0 means the model's probabilities beat the market's own, with the vig removed using both sides' prices. "
+               "ECE measures the sample-weighted average gap between predicted and realized win % across buckets (lower is better).",
                className="note"),
         confusion_section(graded, cm_model),
         html.Div([panel("Totals accuracy", table(_accuracy_rows(graded, "total"), cond=bold)),
                   panel("Spreads accuracy", table(_accuracy_rows(graded, "margin"), cond=bold))], className="grid-even"),
-        panel("Game-by-game archive", table(archive)),
+        panel("Accuracy by predicted % win (BPS)", [
+            html.Div(dcc.Graph(figure=calibration_figure(cal_t["table"], cal_s["table"], cal_ml["table"]),
+                               config={"displayModeBar": False}),
+                     className="inner", style={"marginBottom": "14px"}),
+            html.Div([
+                html.Div([html.Div("Totals (O/U) · vs. book total", className="sub-head"),
+                          table(_format_cal_table(cal_t["table"]), page_size=10, cond=roi_cond)]),
+                html.Div([html.Div("Spreads (ATS) · vs. book spread", className="sub-head"),
+                          table(_format_cal_table(cal_s["table"]), page_size=10, cond=roi_cond)]),
+                html.Div([html.Div("Moneyline (SU) · straight-up winner", className="sub-head"),
+                          table(_format_cal_table(cal_ml["table"]), page_size=10)]),
+            ], className="grid-even"),
+        ], sub="BPS favored-side win probability separated by method of % (O/U, ATS, and straight-up Moneyline)"),
+        panel("Game-by-game archive", archive_section(graded),
+              sub="Book Total AE uses Close Total with fallback to Book Total; missing values are excluded from summary stats"),
     ]
 
 
@@ -1374,12 +1634,12 @@ def model_diagnostics(key):
             for label, i, arr in items:
                 rows.append({"Parameter": label, "Mean": float(arr.mean()), "SD": float(arr.std()),
                              "Low": float(np.quantile(arr, 0.055)), "High": float(np.quantile(arr, 0.945)),
-                             "R̂": pick(rhat, var, i), "ESS bulk": pick(ess_b, var, i), "ESS tail": pick(ess_t, var, i)})
+                             RHAT_COL: pick(rhat, var, i), "ESS bulk": pick(ess_b, var, i), "ESS tail": pick(ess_t, var, i)})
         else:   # long vector (e.g. one rating per team-season): mean/SD/interval describe the spread of its elements' means
             means = np.array([arr.mean() for _, _, arr in items])
             rows.append({"Parameter": f"{var} ({len(items)} values)", "Mean": float(means.mean()), "SD": float(means.std()),
                          "Low": float(np.quantile(means, 0.055)), "High": float(np.quantile(means, 0.945)),
-                         "R̂": float(np.nanmax(rhat.get(var, [np.nan]))), "ESS bulk": float(np.nanmin(ess_b.get(var, [np.nan]))),
+                         RHAT_COL: float(np.nanmax(rhat.get(var, [np.nan]))), "ESS bulk": float(np.nanmin(ess_b.get(var, [np.nan]))),
                          "ESS tail": float(np.nanmin(ess_t.get(var, [np.nan])))})
     params = pd.DataFrame(rows)
     post = idata.posterior
@@ -1412,7 +1672,7 @@ def health_card(key, d):
                          html.P("Not trained yet. Press 1 · Train.", className="empty-sub")], className="health-card")
     n = d["chains"] * d["draws"]
     div_rate = d["divergences"] / n * 100 if np.isfinite(d["divergences"]) else np.nan
-    rows = [("Max R̂", f"{d['max_rhat']:.3f}", _grade(d["max_rhat"], 1.01, 1.05, False)),
+    rows = [(f"Max {RHAT_COL}", f"{d['max_rhat']:.3f}", _grade(d["max_rhat"], 1.01, 1.05, False)),
             ("Min bulk ESS", f"{d['min_ess_bulk']:.0f}", _grade(d["min_ess_bulk"], 400, 100)),
             ("Min tail ESS", f"{d['min_ess_tail']:.0f}", _grade(d["min_ess_tail"], 400, 100)),
             ("Divergences", "—" if not np.isfinite(d["divergences"]) else f"{d['divergences']} ({div_rate:.2f}%)",
@@ -1492,13 +1752,24 @@ def render_diagnostics(tab, _):
     frames = [d["params"].assign(Model=k.upper()) for k, d in diags.items() if d is not None]
     if frames:
         p = pd.concat(frames, ignore_index=True)
-        tbl = pd.DataFrame({"Model": p["Model"], "Parameter": p["Parameter"], "Mean": p["Mean"].round(3), "SD": p["SD"].round(3),
-                            "89% interval": [f"{lo:.2f} to {hi:.2f}" for lo, hi in zip(p["Low"], p["High"])],
-                            "R̂": p["R̂"].round(3), "ESS bulk": p["ESS bulk"].round(0), "ESS tail": p["ESS tail"].round(0)})
-        cond = [{"if": {"filter_query": "{R̂} > 1.01", "column_id": "R̂"}, "color": "#FFB547", "fontWeight": "bold"},
-                {"if": {"filter_query": "{R̂} > 1.05", "column_id": "R̂"}, "color": theme["negative"], "fontWeight": "bold"},
-                {"if": {"filter_query": "{ESS bulk} < 400", "column_id": "ESS bulk"}, "color": "#FFB547", "fontWeight": "bold"},
-                {"if": {"filter_query": "{ESS tail} < 400", "column_id": "ESS tail"}, "color": "#FFB547", "fontWeight": "bold"}]
+        tbl = pd.DataFrame({
+            "Model": p["Model"],
+            "Parameter": p["Parameter"],
+            "Mean": p["Mean"].round(3),
+            "SD": p["SD"].round(3),
+            "89% interval": [f"{lo:.2f} to {hi:.2f}" for lo, hi in zip(p["Low"], p["High"])],
+            RHAT_COL: p[RHAT_COL].round(3),
+            "ESS bulk": p["ESS bulk"].round(0),
+            "ESS tail": p["ESS tail"].round(0),
+        })
+        rhat_q_warn = "{" + RHAT_COL + "} > 1.01"
+        rhat_q_bad = "{" + RHAT_COL + "} > 1.05"
+        cond = [
+            {"if": {"filter_query": rhat_q_warn, "column_id": RHAT_COL}, "color": "#FFB547", "fontWeight": "bold"},
+            {"if": {"filter_query": rhat_q_bad, "column_id": RHAT_COL}, "color": theme["negative"], "fontWeight": "bold"},
+            {"if": {"filter_query": "{ESS bulk} < 400", "column_id": "ESS bulk"}, "color": "#FFB547", "fontWeight": "bold"},
+            {"if": {"filter_query": "{ESS tail} < 400", "column_id": "ESS tail"}, "color": "#FFB547", "fontWeight": "bold"},
+        ]
         params = table(tbl, page_size=20, cond=cond)
     else:
         params = empty_state("No trained models yet.", "Press 1 · Train, then come back here.")

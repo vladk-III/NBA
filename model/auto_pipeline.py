@@ -81,13 +81,19 @@ def plain(o):
     return str(o)
 
 
+AXIS = {"ticks": "", "automargin": True, "title": {"standoff": 15}}
+# The parts of plotly's default template that show through the dashboard's theme; the whole template is 7 KB per chart.
+TEMPLATE = {"layout": {"title": {"x": 0.05}, "xaxis": AXIS, "yaxis": AXIS}}
+
+
 def figure(tree):
-    """Figures carry plotly's full default template; the dashboard's theme overrides all of it that shows."""
+    """Swap the default template in every figure for TEMPLATE."""
     if isinstance(tree, dict):
-        if tree.get("type") == "Graph" and isinstance(tree.get("props", {}).get("figure"), dict):
-            tree["props"]["figure"].get("layout", {}).pop("template", None)
-        for v in tree.values():
-            figure(v)
+        if isinstance(tree.get("data"), list) and isinstance(tree.get("layout"), dict):
+            tree["layout"]["template"] = TEMPLATE
+        else:
+            for v in tree.values():
+                figure(v)
     elif isinstance(tree, list):
         for v in tree:
             figure(v)
