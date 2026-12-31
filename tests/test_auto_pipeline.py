@@ -37,3 +37,12 @@ def test_export_is_plain_json():
     assert out["data"][0]["type"] == "scatter" and out["data"][0]["y"] == [1.0, None, 2.1235]
     assert out["layout"]["template"] == ap.TEMPLATE
     json.dumps(out, allow_nan=False)
+
+
+def test_freshness_times_are_eastern():
+    import sys
+    from pathlib import Path
+    sys.path.insert(0, str(Path(__file__).parent.parent / "model"))
+    import auto_pipeline as ap
+    assert ap.et("2026-12-31T17:03:00Z") == "Thu Dec 31, 12:03 PM ET"
+    assert ap.et("2026-07-01T02:30:00+00:00") == "Tue Jun 30, 10:30 PM ET"
