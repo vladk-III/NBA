@@ -152,6 +152,16 @@ def american_to_decimal(odds):
     return pd.Series(np.where(o < 0, 1.0 + 100.0 / -o, 1.0 + o / 100.0), index=o.index).where(o.notna())
 
 
+def _decimal(price: float) -> float:
+    """american_to_decimal for one price; the backtests call it for every bet."""
+    return 1.0 + (100.0 / -price if price < 0 else price / 100.0)
+
+
+def _implied(price: float) -> float:
+    """american_to_prob for one price."""
+    return -price / (100.0 - price) if price < 0 else 100.0 / (price + 100.0)
+
+
 def prob_to_american(p: float) -> str:
     """Implied break-even American odds string for a win probability p in (0, 1)."""
     if p is None or not np.isfinite(p) or p <= 0.0 or p >= 1.0:
@@ -424,7 +434,7 @@ def bet_profit(won, price) -> float:
     """Profit in units for a 1-unit stake: won True/False, or None for a push."""
     if won is None or pd.isna(price):
         return 0.0 if won is None else np.nan
-    return float(american_to_decimal([price]).iloc[0] - 1.0) if won else -1.0
+    return float(_decimal(price) - 1.0) if won else -1.0
 
 
 def clv_points(market: str, side: str, bet_line: float, close_line: float) -> float:
@@ -490,12 +500,12 @@ def ev_choice(sorted_draws: np.ndarray | None, line: float, price_hi, price_lo) 
     best = None
     for side, p_win, p_loss, price in (("HIGH", p_hi, p_lo, price_hi), ("LOW", p_lo, p_hi, price_lo)):
         price = price if pd.notna(price) else -110.0
-        b = float(american_to_decimal([price]).iloc[0]) - 1.0
+        b = float(_decimal(price)) - 1.0
         ev = p_win * b - p_loss
         q = p_win / (p_win + p_loss) if p_win + p_loss > 0 else 0.0   # win chance excluding pushes
         kelly = max(0.0, (b * q - (1 - q)) / b) * KELLY_FRACTION if b > 0 else 0.0
         cand = {"side": side, "ev": float(ev), "p_win": float(p_win), "price": float(price),
-                "breakeven": float(american_to_prob([price]).iloc[0]), "kelly": float(min(kelly, KELLY_CAP))}
+                "breakeven": float(_implied(price)), "kelly": float(min(kelly, KELLY_CAP))}
         if best is None or cand["ev"] > best["ev"]:
             best = cand
     return best
@@ -554,7 +564,7 @@ def backtest(prep: pd.DataFrame, conf_level: float = 0.55, use_best_price: bool 
             won = None if result == "push" else (result == side)
             bets.append({"won": won, "price": price, "profit": bet_profit(won, price), "ev": ev,
                          "clv": clv_points(market, side, r.get(line_col), r.get(close_col)),
-                         "breakeven": float(american_to_prob([price]).iloc[0])})
+                         "breakeven": float(_implied(price))})
         b = pd.DataFrame(bets)
         graded = b[b["won"].notna()] if len(b) else b
         out[market] = {
@@ -736,7 +746,7 @@ def ml_choice(p_home, price_home, price_away) -> dict | None:
         return None
     best = None
     for side, p, price in (("home", p_home, price_home), ("away", 1 - p_home, price_away)):
-        b = float(american_to_decimal([price]).iloc[0]) - 1.0
+        b = float(_decimal(price)) - 1.0
         ev = p * (b + 1.0) - 1.0
         if best is None or ev > best["ev"]:
             best = {"side": side, "p_win": float(p), "price": float(price), "ev": float(ev),
@@ -755,7 +765,7 @@ def ml_backtest(graded: pd.DataFrame, min_ev: float = 0.03) -> dict:
         if c["ev"] >= min_ev:
             won = r["ml_result"] == f"{c['side']}_win"
             bets.append({"won": won, "profit": bet_profit(won, c["price"]), "ev": c["ev"], "p": c["p_win"],
-                         "be": float(american_to_prob([c["price"]]).iloc[0])})
+                         "be": float(_implied(c["price"]))})
     b = pd.DataFrame(bets)
     mean = lambda col: float(b[col].mean() * 100) if len(b) else np.nan  # noqa: E731
     return {"n_games": n, "n_bets": len(b), "win_rate": mean("won"), "breakeven": mean("be"), "roi": mean("profit"),

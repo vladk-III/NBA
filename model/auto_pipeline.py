@@ -14,6 +14,7 @@ import json
 import logging
 import math
 import os
+import pickle
 import re
 import shutil
 import sys
@@ -100,6 +101,36 @@ def figure(tree):
     return tree
 
 
+def et(when) -> str:
+    """'Thu Dec 31, 12:03 PM ET'"""
+    return pd.Timestamp(when).tz_convert(dash_app.EASTERN).strftime("%a %b %-d, %-I:%M %p ET")
+
+
+def data_collected_at() -> str | None:
+    """When the collector last saved something new; before it kept that, the latest odds snapshot."""
+    stamp = Path("data/last_collected.json")
+    if stamp.exists():
+        return json.loads(stamp.read_text())["collected_at"]
+    _, odds = dash_app.load_data(fresh=False)
+    return None if odds.empty else odds["snapshot_utc"].max()
+
+
+FRESHNESS_CSS = """
+.freshness { display: flex; flex-wrap: wrap; gap: 4px 18px; margin: -10px 0 18px; font-size: 13px; color: var(--soft); }
+.freshness b { color: var(--text); font-weight: 600; }
+"""
+
+
+def layout_with_freshness(trained_at) -> dict:
+    """The dashboard's page with a line under the header, on every tab, saying how current it is."""
+    html, collected = dash_app.html, data_collected_at()
+    page = plain(dash_app.app.layout)
+    line = html.Div([html.Span(["Data last collected ", html.B(et(collected) if collected else "—")]),
+                     html.Span(["Models last run ", html.B(et(trained_at))])], className="freshness")
+    page["props"]["children"].insert(1, plain(line))
+    return page
+
+
 def slug(text: str) -> str:
     return re.sub(r"[^A-Za-z0-9]+", "_", text).strip("_")
 
@@ -114,8 +145,10 @@ def export_site(out: Path, status: dict, now: datetime) -> str:
     def write(name, obj):
         (root / f"{name}.json").write_text(json.dumps(figure(plain(obj)), ensure_ascii=False, separators=(",", ":")))
 
+    with open(d.BUNDLE_PATH, "rb") as f:
+        trained_at = pickle.load(f)["trained_at"]
     store = slate_store(read_history())
-    write("layout", {"layout": d.app.layout, "css": d.APP_CSS})
+    write("layout", {"layout": layout_with_freshness(trained_at), "css": d.APP_CSS + FRESHNESS_CSS})
     for basis in ("median", "mean"):
         strip, bets, edges, tables = d.render_results(store, basis)
         write(f"forecast_{basis}", {"slate-strip": strip, "best-bets": bets, "edge-board": edges, "dash-results": tables})

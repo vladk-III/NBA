@@ -13,11 +13,11 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: "Mode (auto picks from the time of day)"
+        description: "Mode (pregame = morning lines if not taken yet, then always train and predict)"
         required: false
         default: "auto"
         type: choice
-        options: [auto, due, postgame, morning, closing, validate, probe]
+        options: [pregame, auto, due, postgame, morning, closing, validate, probe]
       date:
         description: "Override today's date (ET), YYYY-MM-DD"
         required: false
@@ -72,6 +72,7 @@ jobs:
             "17 8 * * *")    ARGS+=(--mode postgame) ;;
           esac
           if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            [ "$MODE" = "pregame" ] && MODE=morning
             [ -n "$MODE" ] && ARGS+=(--mode "$MODE")
             [ -n "$DATE" ] && ARGS+=(--date "$DATE")
             [ "$FORCE" = "true" ] && ARGS+=(--force)
@@ -91,6 +92,9 @@ jobs:
           git config user.email "nba-bot@users.noreply.github.com"
           git add data/
           git diff --cached --quiet && echo "No changes to commit" && exit 0
+          # Written only alongside new data, so the app can say how fresh the data is.
+          printf '{"collected_at": "%s", "mode": "%s"}\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$MODE" > data/last_collected.json
+          git add data/last_collected.json
           git commit -m "data: ${MODE} — ${DAY}"
           for i in 1 2 3; do
             git pull --rebase origin "$BRANCH" && git push origin "HEAD:$BRANCH" && echo "pushed=true" >> "$GITHUB_OUTPUT" && exit 0
@@ -102,7 +106,7 @@ jobs:
       # New lines or results: retrain, regrade, forecast and refresh the app. Closing counts too, for games
       # whose line wasn't up yet in the morning.
       - name: Start predictions
-        if: always() && steps.commit.outputs.pushed == 'true' && github.ref_name == 'main'
+        if: always() && (steps.commit.outputs.pushed == 'true' || github.event.inputs.mode == 'pregame') && github.ref_name == 'main'
         env:
           GH_TOKEN: ${{ github.token }}
         run: gh workflow run nba_predict.yml --ref main --repo "$GITHUB_REPOSITORY"

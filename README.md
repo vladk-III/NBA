@@ -31,6 +31,8 @@ GitHub starts scheduled runs hours late and skips some, so the collector checks 
 
 Snapshots only cover games that have not tipped off yet. A run fails (and GitHub emails you) if games remain today but the odds snapshot came back empty or errored; stats are still committed.
 
+On top of that, a scheduled task in the owner's Claude account starts a `pregame` run one hour before each day's first tip: it takes the morning lines if GitHub hasn't yet, then always trains and predicts. The app shows under its header when data was last collected (`data/last_collected.json`) and when the models last ran.
+
 ### Automatic training and predictions
 
 Every collection that saves something starts **NBA Train, Predict & Publish**: train Models A, B and C, fit BPS (2,000 particles, δ = β = 0.9), forecast, export the app's data. A game is forecast once, the first time it has a line and before it tips; that forecast is the one graded. Forecasts are appended to `data/predictions_history.csv`.
